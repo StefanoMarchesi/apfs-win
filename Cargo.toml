@@ -1,0 +1,13 @@
+[package]
+name = "apfsread"
+version = "0.1.0"
+edition = "2021"
+description = "Lettore APFS in sola lettura per Windows (anche ARM64)"
+license = "MIT"
+
+[dependencies]
+miniz_oxide = "0.8"
+unicode-normalization = "0.1"
+
+[profile.release]
+debug = 1
