@@ -17,6 +17,7 @@ use crate::obj::le32;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,9 @@ pub struct Device {
     reconnect: Mutex<Reconnect>,
     /// Aperto con diritti di scrittura (solo tramite `open_rw`).
     rw: bool,
+    /// Primo blocco oltre il container: nessuna scrittura da qui in poi
+    /// (impostato da `Container::open`; u64::MAX = non ancora noto).
+    write_limit: AtomicU64,
 }
 
 #[cfg(windows)]
@@ -167,6 +171,7 @@ impl Device {
             cache: Mutex::new(BlockCache { map: HashMap::new(), order: VecDeque::new() }),
             reconnect: Mutex::new(Reconnect { uuid: None, last_failure: None }),
             rw: false,
+            write_limit: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -179,11 +184,33 @@ impl Device {
             cache: Mutex::new(BlockCache { map: HashMap::new(), order: VecDeque::new() }),
             reconnect: Mutex::new(Reconnect { uuid: None, last_failure: None }),
             rw: true,
+            write_limit: AtomicU64::new(u64::MAX),
         })
     }
 
     pub fn is_rw(&self) -> bool {
         self.rw
+    }
+
+    /// Limita le scritture ai primi `blocks` blocchi (la dimensione del container).
+    pub fn set_write_limit(&self, blocks: u64) {
+        self.write_limit.store(blocks, Ordering::Relaxed);
+    }
+
+    /// Rifiuta le scritture che finiscono oltre il limite (offset in byte
+    /// relativo al container, lunghezza in byte).
+    fn check_limit(&self, off: u64, len: u64) -> Result<()> {
+        let lim = self.write_limit.load(Ordering::Relaxed);
+        if lim == u64::MAX {
+            return Ok(());
+        }
+        let end = off.checked_add(len).ok_or_else(|| Error::msg("scrittura: offset fuori intervallo"))?;
+        if end > lim.saturating_mul(self.block_size) {
+            return Err(Error::msg(format!(
+                "scrittura rifiutata: offset {off} + {len} oltre la fine del container ({lim} blocchi)"
+            )));
+        }
+        Ok(())
     }
 
     /// Scrive un intero blocco (indirizzo fisico APFS) e aggiorna la cache.
@@ -198,6 +225,10 @@ impl Device {
                 data.len()
             )));
         }
+        self.check_limit(
+            paddr.checked_mul(self.block_size).ok_or_else(|| Error::msg("write_block: indirizzo fuori intervallo"))?,
+            self.block_size,
+        )?;
         let src = self.current();
         let abs = paddr
             .checked_mul(self.block_size)
@@ -233,6 +264,7 @@ impl Device {
         if data.is_empty() {
             return Ok(());
         }
+        self.check_limit(off, data.len() as u64)?;
         let src = self.current();
         let abs = src
             .base
@@ -267,6 +299,7 @@ impl Device {
     }
 
     /// UUID del container (nx_uuid), dal blocco 0.
+    #[allow(dead_code)]
     pub fn uuid_of_container(&self) -> Result<[u8; 16]> {
         let b = self.block(0)?;
         if b.len() < 88 || le32(&b, 32) != NX_MAGIC {
@@ -438,6 +471,24 @@ mod tests {
         assert_eq!(r.uuid_of_container().unwrap()[15], 0xAF);
         drop(d);
         drop(r);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn limite_di_scrittura() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("apfs-win-test-lim-{}.img", std::process::id()));
+        std::fs::write(&p, vec![0u8; 16 * 4096]).unwrap();
+        let d = Device::open_rw(p.to_str().unwrap(), 0).unwrap();
+        d.set_write_limit(8);
+        let b = vec![1u8; 4096];
+        d.write_block(7, &b).unwrap();
+        assert!(d.write_block(8, &b).is_err());
+        assert!(d.write_block(u64::MAX / 2, &b).is_err());
+        d.write_at_raw(7 * 4096, &b).unwrap();
+        assert!(d.write_at_raw(7 * 4096, &[b.clone(), b.clone()].concat()).is_err());
+        assert!(d.write_at_raw(8 * 4096, &b).is_err());
+        drop(d);
         let _ = std::fs::remove_file(&p);
     }
 }

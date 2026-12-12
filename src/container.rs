@@ -10,6 +10,7 @@ use crate::volume::Volume;
 
 const NX_MAGIC: u32 = 0x4253_584e; // "NXSB"
 const NX_MAX_FS: usize = 100;
+const MAX_DESC_SCAN: u64 = 1 << 16;
 
 pub struct Container {
     pub dev: Device,
@@ -43,7 +44,8 @@ impl Container {
         let desc_blocks = le32(&b0, 104);
         let desc_base = le64(&b0, 112);
         if desc_blocks & 0x8000_0000 == 0 {
-            for i in 0..desc_blocks as u64 {
+            // Tetto: un'area descrittori enorme indica un superblock corrotto.
+            for i in 0..(desc_blocks as u64).min(MAX_DESC_SCAN) {
                 let Ok(b) = dev.block(desc_base + i) else { continue };
                 if obj_type(&b) == OT_NX_SUPERBLOCK
                     && le32(&b, 32) == NX_MAGIC
@@ -66,6 +68,8 @@ impl Container {
         // L'UUID del container (nx_uuid) permette di ritrovare il disco se
         // viene scollegato e ricollegato con un altro numero.
         dev.set_identity(sb[72..88].try_into().unwrap());
+        // Nessuna scrittura oltre la fine del container.
+        dev.set_write_limit(le64(&sb, 40));
         let omap = Omap::open(&dev, le64(&sb, 160))?;
         let max_fs = (le32(&sb, 180) as usize).min(NX_MAX_FS);
         let fs_oids = (0..max_fs).map(|i| le64(&sb, 184 + 8 * i)).filter(|&o| o != 0).collect();

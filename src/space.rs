@@ -143,6 +143,8 @@ impl Space {
         if chunks.len() != chunk_count {
             bail!("spaceman: {} chunk-info trovate, attese {chunk_count}", chunks.len());
         }
+        let pool = Self::load_pool(dev, sm_block);
+        Self::check_bitmaps(&chunks, pool.as_ref())?;
         Ok(Space {
             sm: sm_block.to_vec(),
             bpc,
@@ -161,8 +163,36 @@ impl Space {
             cursor_chunk: 0,
             cursor_bit: 0,
             free_total,
-            pool: Self::load_pool(dev, sm_block),
+            pool,
         })
+    }
+
+    /// Coerenza tra le zone e il pool interno. Se una scrittura si è
+    /// interrotta dopo aver attivato una zona (CIB aggiornato) ma prima del
+    /// superblock, il blocco bitmap della zona può risultare libero nel pool:
+    /// riusarlo distruggerebbe la bitmap. In quel caso si rifiuta di scrivere.
+    fn check_bitmaps(chunks: &[Chunk], pool: Option<&Pool>) -> Result<()> {
+        let mut seen = HashSet::new();
+        for (k, c) in chunks.iter().enumerate() {
+            if c.bitmap_addr == 0 {
+                continue;
+            }
+            if !seen.insert(c.bitmap_addr) {
+                bail!("spaceman incoerente: due zone usano la stessa bitmap (blocco {}): scrittura rifiutata", c.bitmap_addr);
+            }
+            if let Some(p) = pool {
+                if c.bitmap_addr >= p.ip_base && c.bitmap_addr < p.ip_base + p.ip_count {
+                    let i = (c.bitmap_addr - p.ip_base) as usize;
+                    if i / 8 >= p.bits.len() || !bit(&p.bits, i) {
+                        bail!(
+                            "spaceman incoerente: la bitmap della zona {k} (blocco {}) risulta libera nel pool interno (scrittura interrotta?): scrittura rifiutata",
+                            c.bitmap_addr
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load_pool(dev: &Device, sm: &[u8]) -> Option<Pool> {
@@ -252,13 +282,15 @@ impl Space {
         let Some(pool) = self.pool.as_mut() else {
             bail!("nessun blocco libero e pool interno non disponibile");
         };
-        let Some(i) = (0..pool.ip_count as usize).find(|&i| !bit(&pool.bits, i)) else {
+        let limit = (pool.ip_count as usize).min(pool.bits.len() * 8);
+        let Some(i) = (0..limit).find(|&i| !bit(&pool.bits, i)) else {
             bail!("pool interno esaurito");
         };
         pool.bits[i / 8] |= 1 << (i % 8);
         pool.dirty = true;
         let b = pool.ip_base + i as u64;
-        let free = self.chunks[k].block_count;        self.chunks[k].bitmap_addr = b;
+        let free = self.chunks[k].block_count;
+        self.chunks[k].bitmap_addr = b;
         self.chunks[k].free = free;
         self.bitmaps.insert(k, bm);
         self.alloc_chunks.insert(k);
@@ -660,6 +692,74 @@ mod tests {
         // blocco 20 liberato, 8 e 9 in uso
         let bm0 = i3.dev.block(2).unwrap();
         assert!(!bit(&bm0, 20) && bit(&bm0, 8) && bit(&bm0, 9));
+    }
+
+    /// Aggiunge allo spaceman un pool interno: ip_base=2, due blocchi (le
+    /// bitmap delle zone 0 e 1), bitmap del pool negli slot 4 e 5.
+    fn with_pool(img: &Img, pool_bits: u8) -> Vec<u8> {
+        let mut sm = img.sm.clone();
+        sm[152..160].copy_from_slice(&2u64.to_le_bytes()); // ip_block_count
+        sm[160..164].copy_from_slice(&1u32.to_le_bytes()); // ip_bm_size_in_blocks
+        sm[164..168].copy_from_slice(&2u32.to_le_bytes()); // ip_bm_block_count
+        sm[168..176].copy_from_slice(&4u64.to_le_bytes()); // ip_bm_base
+        sm[176..184].copy_from_slice(&2u64.to_le_bytes()); // ip_base
+        sm[SM_IP_HEAD..SM_IP_HEAD + 2].copy_from_slice(&1u16.to_le_bytes());
+        sm[SM_IP_HEAD + 2..SM_IP_HEAD + 4].copy_from_slice(&1u16.to_le_bytes());
+        sm[324..328].copy_from_slice(&400u32.to_le_bytes());
+        sm[328..332].copy_from_slice(&408u32.to_le_bytes());
+        sm[332..336].copy_from_slice(&416u32.to_le_bytes());
+        sm[408..410].copy_from_slice(&0u16.to_le_bytes()); // slot corrente 0 -> blocco 4
+        sm[416..420].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        seal(&mut sm);
+        let mut data = std::fs::read(&img.path).unwrap();
+        data[4 * BS] = pool_bits;
+        std::fs::write(&img.path, &data).unwrap();
+        sm
+    }
+
+    fn load_err(dev: &Device, sm: &[u8]) -> String {
+        match Space::load(dev, sm) {
+            Err(e) => e.0,
+            Ok(_) => panic!("doveva fallire"),
+        }
+    }
+
+    #[test]
+    fn pool_bitmap_libera_rifiutata() {
+        // bit del pool spenti: le bitmap delle zone 0 e 1 risultano libere
+        let img = make("p1", 0);
+        let sm = with_pool(&img, 0b00);
+        let dev = Device::open(img.path.to_str().unwrap(), 0).unwrap();
+        let mut dev = dev;
+        dev.set_block_size(BS as u64);
+        assert!(load_err(&dev, &sm).contains("libera nel pool"));
+        // solo la zona 0 segnata: rifiutata per la zona 1
+        let img = make("p2", 0);
+        let sm = with_pool(&img, 0b01);
+        let mut dev = Device::open(img.path.to_str().unwrap(), 0).unwrap();
+        dev.set_block_size(BS as u64);
+        assert!(load_err(&dev, &sm).contains("zona 1"));
+        // entrambe segnate: accettato
+        let img = make("p3", 0);
+        let sm = with_pool(&img, 0b11);
+        let mut dev = Device::open(img.path.to_str().unwrap(), 0).unwrap();
+        dev.set_block_size(BS as u64);
+        let sp = Space::load(&dev, &sm).unwrap();
+        assert!(sp.pool.is_some());
+    }
+
+    #[test]
+    fn bitmap_duplicata_rifiutata() {
+        let img = make("d", 0);
+        let mut data = std::fs::read(&img.path).unwrap();
+        // la zona 1 punta alla stessa bitmap della zona 0
+        let o = BS + CIB_HDR + CI_SIZE + 24;
+        data[o..o + 8].copy_from_slice(&2u64.to_le_bytes());
+        seal(&mut data[BS..2 * BS]);
+        std::fs::write(&img.path, &data).unwrap();
+        let mut dev = Device::open(img.path.to_str().unwrap(), 0).unwrap();
+        dev.set_block_size(BS as u64);
+        assert!(load_err(&dev, &img.sm).contains("stessa bitmap"));
     }
 
     #[test]
