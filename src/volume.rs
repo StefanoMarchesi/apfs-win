@@ -35,6 +35,9 @@ const UF_COMPRESSED: u32 = 0x20;
 /// Tipo di extended field con il data stream (j_dstream_t) del file.
 const INO_EXT_TYPE_DSTREAM: u8 = 8;
 
+/// Massimo stream letto tutto in memoria (read_stream_all).
+const MAX_STREAM_IN_RAM: u64 = 4 << 30;
+
 #[derive(Clone, Debug, Default)]
 pub struct Inode {
     pub id: u64,
@@ -47,7 +50,11 @@ pub struct Inode {
     pub access_ns: u64,
     pub nlink: u32,
     pub bsd_flags: u32,
+    /// j_inode_val_t.internal_flags (offset 48): WAS_CLONED, ecc.
+    pub internal_flags: u64,
+    #[allow(dead_code)]
     pub uid: u32,
+    #[allow(dead_code)]
     pub gid: u32,
     pub mode: u16,
     /// Dimensione logica del data stream (0 se assente).
@@ -88,6 +95,10 @@ pub struct DirEntry {
 
 pub struct Volume<'c> {
     pub c: &'c Container,
+    /// oid virtuale del superblock del volume (chiave nell'object map del container).
+    pub oid: u64,
+    /// apfs_incompatible_features del superblock del volume.
+    pub incompat: u64,
     pub omap: Omap,
     pub root_tree: u64,
     pub name: String,
@@ -125,6 +136,9 @@ pub fn role_name(role: u16) -> &'static str {
 
 /// (identificativo oggetto, tipo di record) dalla chiave j_key_t.
 pub fn split_key(k: &[u8]) -> (u64, u8) {
+    if k.len() < 8 {
+        return (0, 0);
+    }
     let v = le64(k, 0);
     (v & 0x0fff_ffff_ffff_ffff, (v >> 60) as u8)
 }
@@ -143,6 +157,7 @@ fn parse_inode(id: u64, v: &[u8]) -> Result<Inode> {
         access_ns: le64(v, 40),
         nlink: le32(v, 56),
         bsd_flags: le32(v, 68),
+        internal_flags: le64(v, 48),
         uid: le32(v, 72),
         gid: le32(v, 76),
         mode: le16(v, 80),
@@ -186,6 +201,8 @@ impl<'c> Volume<'c> {
         let fs_flags = le64(&b, 264);
         Ok(Volume {
             c,
+            oid,
+            incompat,
             omap: Omap::open(&c.dev, le64(&b, 128))?,
             root_tree: le64(&b, 136),
             name: cstr(&b[704..960]),
@@ -384,6 +401,11 @@ impl<'c> Volume<'c> {
     }
 
     pub fn read_stream_all(&self, stream_id: u64, size: u64) -> Result<Vec<u8>> {
+        // Tetto all'allocazione: la dimensione viene da un'intestazione su disco.
+        let max = self.c.block_count.saturating_mul(self.c.block_size).min(MAX_STREAM_IN_RAM);
+        if size > max {
+            bail!("stream {stream_id} di {size} byte: troppo grande per essere letto in memoria");
+        }
         let mut v = vec![0u8; size as usize];
         let n = self.read_stream(stream_id, size, 0, &mut v)?;
         v.truncate(n);
@@ -428,5 +450,22 @@ impl<'c> Volume<'c> {
         } else {
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inode_flag_interni_e_chiavi_corte() {
+        let mut v = vec![0u8; 92];
+        v[8..16].copy_from_slice(&77u64.to_le_bytes()); // private_id
+        v[48..56].copy_from_slice(&0x410u64.to_le_bytes()); // WAS_CLONED | WAS_EVER_CLONED
+        let ino = parse_inode(5, &v).unwrap();
+        assert_eq!(ino.private_id, 77);
+        assert_eq!(ino.internal_flags, 0x410);
+        assert!(parse_inode(5, &v[..50]).is_err());
+        assert_eq!(split_key(&[1, 2, 3]), (0, 0));
     }
 }

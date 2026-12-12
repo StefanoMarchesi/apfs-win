@@ -48,7 +48,7 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16]> {
 
 pub fn check_rw_allowed(c: &Container) -> Result<()> {
     let uuid: [u8; 16] = c.sb[72..88].try_into().unwrap();
-    if c.block_count * c.block_size > MAX_RW_BYTES {
+    if c.block_count.checked_mul(c.block_size).map_or(true, |b| b > MAX_RW_BYTES) {
         bail!("scrittura rifiutata: il container è troppo grande per essere un disco di prova");
     }
     if !ALLOWED_RW_UUIDS.contains(&uuid) && EXTRA_UUID.get() != Some(&uuid) {
@@ -209,6 +209,17 @@ fn load_checkpoint(c: &Container) -> Result<Checkpoint> {
         map_block: Vec::new(),
         entries: Vec::new(),
     };
+    if cp.desc_blocks == 0 || cp.data_blocks == 0 {
+        bail!("aree dei checkpoint vuote: scrittura non supportata");
+    }
+    if cp.desc_idx >= cp.desc_blocks || cp.data_idx >= cp.data_blocks || cp.desc_len > cp.desc_blocks || cp.data_len > cp.data_blocks {
+        bail!("indici dei checkpoint fuori dalle aree: scrittura non supportata");
+    }
+    // Il nuovo checkpoint (2 descrittori, data_len oggetti) non deve
+    // sovrapporsi a quello corrente.
+    if cp.desc_len + 2 > cp.desc_blocks || cp.data_len.saturating_mul(2) > cp.data_blocks {
+        bail!("aree dei checkpoint troppo piccole per un nuovo checkpoint senza sovrascrivere quello corrente");
+    }
     let mut maps = 0;
     for k in 0..cp.desc_len {
         let p = cp.desc_base + (cp.desc_idx + k) % desc_blocks;
@@ -218,6 +229,9 @@ fn load_checkpoint(c: &Container) -> Result<Checkpoint> {
             cp.map_paddr = p;
             cp.map_block = b.to_vec();
             let n = le32(&b, 36) as usize;
+            if 40 + n * 40 > b.len() {
+                bail!("mappa del checkpoint con {n} voci: fuori dal blocco");
+            }
             for i in 0..n {
                 let e = 40 + i * 40;
                 cp.entries.push(Mapping {
@@ -252,10 +266,46 @@ pub fn free_blocks(c: &Container) -> Result<u64> {
     Ok(Space::load(&c.dev, &sm_block)?.free_count())
 }
 
-pub struct VolCtx<'a> {
-    pub vol: &'a Volume<'a>,
-    pub vsb: Vec<u8>,
-    pub vsb_paddr: u64,
+/// Bit incompat del volume ammessi in scrittura: CASE_INSENSITIVE (0x1) e
+/// NORMALIZATION_INSENSITIVE (0x8). `drec_key` produce sempre chiavi con hash.
+const VOL_INCOMPAT_RW_OK: u64 = 0x1 | 0x8;
+
+/// Controlli sul volume prima di qualsiasi scrittura.
+fn check_volume_writable(c: &Container, vol: &Volume) -> Result<()> {
+    if !std::ptr::eq(vol.c, c) {
+        bail!("il volume non appartiene a questo container: errore interno");
+    }
+    if vol.encrypted || vol.sealed {
+        bail!("volume cifrato o sigillato: scrittura non supportata");
+    }
+    if vol.incompat & !VOL_INCOMPAT_RW_OK != 0 {
+        bail!("scrittura rifiutata: il volume usa funzioni non supportate (incompat {:#x})", vol.incompat);
+    }
+    if !vol.hashed() {
+        bail!("scrittura rifiutata: il volume usa nomi senza hash (né case- né normalization-insensitive)");
+    }
+    if !c.fs_oids.contains(&vol.oid) {
+        bail!("volume non ritrovato nel container");
+    }
+    Ok(())
+}
+
+/// Lo xid più alto tra i superblock validi sul disco (blocco 0 e area dei
+/// descrittori), letti senza cache: serve a scoprire se un altro processo ha
+/// scritto dopo l'apertura.
+fn max_xid_on_disk(c: &Container, cp: &Checkpoint) -> Result<u64> {
+    let bs = c.block_size;
+    let mut best = 0u64;
+    let mut check = |b: &[u8]| {
+        if b.len() >= 40 && le32(b, 32) == NX_MAGIC && obj_type(b) == OT_NX_SUPERBLOCK && checksum_ok(b) {
+            best = best.max(obj_xid(b));
+        }
+    };
+    check(&c.dev.read_raw(0, bs as usize)?);
+    for i in 0..cp.desc_blocks {
+        check(&c.dev.read_raw((cp.desc_base + i) * bs, bs as usize)?);
+    }
+    Ok(best)
 }
 
 /// Esegue una transazione: `edit` riceve la transazione e il superblock del
@@ -270,9 +320,7 @@ pub fn run_txn(
     if !c.dev.is_rw() {
         bail!("il disco non è stato aperto in scrittura");
     }
-    if vol.encrypted || vol.sealed {
-        bail!("volume cifrato o sigillato: scrittura non supportata");
-    }
+    check_volume_writable(c, vol)?;
     let bs = c.block_size as usize;
     let cp = load_checkpoint(c)?;
     let xid = c.xid + 1;
@@ -290,8 +338,6 @@ pub fn run_txn(
     let sm_block = c.dev.block(sm_map.paddr)?;
     let space = Space::load(&c.dev, &sm_block)?;
 
-    let vsb_oid = c.fs_oids[0];
-    let _ = vsb_oid;
     let mut t = Txn {
         c,
         vol_omap: &vol.omap,
@@ -307,15 +353,14 @@ pub fn run_txn(
     };
 
     // Superblock del volume (copia da modificare).
-    let vol_oid = *c
-        .fs_oids
-        .iter()
-        .find(|&&o| c.omap.resolve(&c.dev, o, c.xid).ok().map_or(false, |p| {
-            c.dev.block(p).map_or(false, |b| cstr(&b[704..960]) == vol.name)
-        }))
-        .ok_or_else(|| Error::msg("volume non ritrovato"))?;
+    // Ritrovato per oid (salvato da Volume::open), non per nome: due volumi
+    // possono avere lo stesso nome.
+    let vol_oid = vol.oid;
     let vsb_old_paddr = c.omap.resolve(&c.dev, vol_oid, c.xid)?;
     let mut vsb = c.dev.block(vsb_old_paddr)?.to_vec();
+    if vsb.len() < 1024 || le32(&vsb, 32) != 0x4253_5041 || !checksum_ok(&vsb) || le64(&vsb, 56) != vol.incompat {
+        bail!("superblock del volume cambiato o non valido: scrittura annullata");
+    }
     if le64(&vsb, 216) != 0 {
         bail!("il volume ha snapshot: scrittura non supportata");
     }
@@ -371,7 +416,9 @@ pub fn run_txn(
     // Contabilità dei blocchi del volume (alberi e object map).
     let allocs = t.space.allocated_this_txn().len() as u64;
     let frees = t.space.freed_this_txn().len() as u64;
-    let alloc_count = le64(&vsb, 88) + allocs - frees;
+    let alloc_count = (le64(&vsb, 88) + allocs)
+        .checked_sub(frees)
+        .ok_or_else(|| Error::msg("contabilità dei blocchi del volume negativa: errore interno"))?;
     put64(&mut vsb, 88, alloc_count);
     let (tot_a, tot_f) = (le64(&vsb, 224) + allocs, le64(&vsb, 232) + frees);
     put64(&mut vsb, 224, tot_a);
@@ -451,12 +498,22 @@ pub fn run_txn(
     put64(&mut nsb, 16, xid);
     put64(&mut nsb, 88, t.next_oid);
     put64(&mut nsb, 96, xid + 1);
+    // nx_xp_desc_next / nx_xp_data_next: primo blocco libero dopo il nuovo checkpoint.
+    put32(&mut nsb, 128, ((new_desc_idx + 2) % cp.desc_blocks) as u32);
+    put32(&mut nsb, 132, ((new_data_idx + cp.data_len) % cp.data_blocks) as u32);
     put32(&mut nsb, 136, new_desc_idx as u32);
     put32(&mut nsb, 140, 2);
     put32(&mut nsb, 144, new_data_idx as u32);
     put32(&mut nsb, 148, cp.data_len as u32);
     put64(&mut nsb, 160, co_phys_new);
     let nsb = seal(nsb);
+
+    // Un altro processo (o un Mac) ha scritto dopo l'apertura? Allora il
+    // nostro stato è vecchio: non si scrive nulla.
+    let on_disk = max_xid_on_disk(c, &cp)?;
+    if on_disk != c.xid {
+        bail!("il container è cambiato dall'apertura (xid su disco {on_disk}, atteso {}): scrittura annullata", c.xid);
+    }
 
     // Scrittura nell'ordine di sicurezza.
     let dev = &c.dev;
@@ -643,9 +700,11 @@ pub fn create_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Re
         bail!("nome non valido: {name}");
     }
     let parent = vol.lookup(&parents.join("/"))?;
-    if !vol.inode(parent)?.is_dir() {
+    let pino = vol.inode(parent)?;
+    if !pino.is_dir() {
         bail!("{} non è una cartella", parents.join("/"));
     }
+    check_not_immutable(&pino, "cartella genitore")?;
     if vol.lookup_in(parent, name)?.is_some() {
         bail!("esiste già: {path}");
     }
@@ -655,6 +714,9 @@ pub fn create_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Re
         Ok(())
     })?;
     let mut parent_val = parent_val.ok_or_else(|| Error::msg("inode del genitore non trovato"))?;
+    if parent_val.len() < 92 {
+        bail!("record dell'inode {parent} troppo corto");
+    }
     let name = name.to_string();
     let bs = c.block_size;
     run_txn(c, &vol, &mut |t, vsb| {
@@ -803,7 +865,50 @@ struct Recs {
     has_dsid: bool,
 }
 
-fn gather(vol: &Volume, id: u64) -> Result<Recs> {
+/// Flag interni dell'inode (j_inode_val_t.internal_flags).
+const INODE_WAS_CLONED: u64 = 0x10;
+const INODE_BEING_TRUNCATED: u64 = 0x80;
+const INODE_WAS_EVER_CLONED: u64 = 0x400;
+/// Flag BSD che bloccano ogni modifica: uchg, uappnd, schg, sappnd
+/// (gli stessi di `Fs::immutable` in winfsp.rs).
+const BSD_NO_CHANGE: u32 = 0x2 | 0x4 | 0x2_0000 | 0x4_0000;
+/// Limite ai passi quando si risale la catena delle cartelle.
+const MAX_DEPTH: u32 = 4096;
+
+fn check_not_immutable(ino: &crate::volume::Inode, what: &str) -> Result<()> {
+    if ino.bsd_flags & BSD_NO_CHANGE != 0 {
+        bail!("{what}: bloccato dal Mac (flag uchg/schg/uappnd/sappnd)");
+    }
+    Ok(())
+}
+
+/// Il data stream del file appartiene solo a lui? Rifiuta i file clonati
+/// (private_id diverso dall'id, flag WAS_CLONED/WAS_EVER_CLONED) e quelli
+/// con un DSTREAM_ID con refcnt diverso da 1: gli extent sarebbero condivisi.
+fn check_stream_exclusive(vol: &Volume, ino: &crate::volume::Inode, path: &str) -> Result<()> {
+    if ino.private_id != ino.id {
+        bail!("{path}: data stream condiviso (clone, private_id {} diverso dall'id {}): non supportato", ino.private_id, ino.id);
+    }
+    if ino.internal_flags & (INODE_WAS_CLONED | INODE_WAS_EVER_CLONED | INODE_BEING_TRUNCATED) != 0 {
+        bail!("{path}: file clonato o in troncamento (flag interni {:#x}): non supportato", ino.internal_flags);
+    }
+    let mut bad: Option<u32> = None;
+    vol.records(ino.private_id, 6, &mut |_, v| {
+        let r = if v.len() >= 4 { le32(v, 0) } else { 0 };
+        if r != 1 {
+            bad = Some(r);
+        }
+        Ok(())
+    })?;
+    if let Some(r) = bad {
+        bail!("{path}: data stream con refcnt {r} (condiviso): non supportato");
+    }
+    Ok(())
+}
+
+fn gather(vol: &Volume, ino: &crate::volume::Inode) -> Result<Recs> {
+    let id = ino.id;
+    let sid = ino.private_id;
     let mut r = Recs { inode_key: vec![], inode: vec![], xattrs: vec![], extents: vec![], has_dsid: false };
     vol.records(id, 3, &mut |k, v| {
         r.inode_key = k.to_vec();
@@ -817,11 +922,14 @@ fn gather(vol: &Volume, id: u64) -> Result<Recs> {
         r.xattrs.push((k.to_vec(), v.to_vec()));
         Ok(())
     })?;
-    vol.records(id, 8, &mut |k, v| {
+    vol.records(sid, 8, &mut |k, v| {
+        if k.len() < 16 || v.len() < 16 {
+            return Err(Error::msg(format!("extent del file {id} malformato")));
+        }
         r.extents.push((k.to_vec(), v.to_vec()));
         Ok(())
     })?;
-    vol.records(id, 6, &mut |_, _| {
+    vol.records(sid, 6, &mut |_, _| {
         r.has_dsid = true;
         Ok(())
     })?;
@@ -838,6 +946,9 @@ fn find_drec(vol: &Volume, parent: u64, name: &str) -> Result<(Vec<u8>, Vec<u8>)
     let hashed = vol.hashed();
     let mut found = None;
     vol.records(parent, 9, &mut |k, v| {
+        if k.len() < if hashed { 12 } else { 10 } {
+            return Ok(());
+        }
         let (s, l) = if hashed { (12, (le32(k, 8) & 0x3ff) as usize) } else { (10, le16(k, 8) as usize) };
         if k.len() >= s && vol.norm(&cstr(&k[s..(s + l).min(k.len())])) == want {
             found = Some((k.to_vec(), v.to_vec()));
@@ -892,7 +1003,60 @@ fn parent_inode_val(vol: &Volume, parent: u64) -> Result<Vec<u8>> {
         pv = Some(v.to_vec());
         Ok(())
     })?;
-    pv.ok_or_else(|| Error::msg("inode del genitore non trovato"))
+    let pv = pv.ok_or_else(|| Error::msg("inode del genitore non trovato"))?;
+    if pv.len() < 92 {
+        bail!("record dell'inode {parent} troppo corto");
+    }
+    Ok(pv)
+}
+
+/// Controlli e record raccolti prima di cancellare una voce.
+struct DelPlan {
+    recs: Recs,
+    drec_k: Vec<u8>,
+    is_dir: bool,
+    id: u64,
+}
+
+fn plan_delete(vol: &Volume, parent: u64, entry: &crate::volume::DirEntry, path: &str) -> Result<DelPlan> {
+    let ino = vol.inode(entry.id)?;
+    let is_dir = ino.is_dir();
+    if !is_dir && !ino.is_file() {
+        bail!("{path}: solo file e cartelle si possono cancellare");
+    }
+    check_not_immutable(&ino, path)?;
+    if ino.is_file() && ino.nlink > 1 {
+        bail!("{path}: ha più hard link, non supportato");
+    }
+    if ino.is_file() {
+        check_stream_exclusive(vol, &ino, path)?;
+    }
+    if is_dir && !vol.readdir(entry.id)?.is_empty() {
+        bail!("{path}: la cartella non è vuota");
+    }
+    let recs = gather(vol, &ino)?;
+    let (drec_k, _) = find_drec(vol, parent, &entry.name)?;
+    Ok(DelPlan { recs, drec_k, is_dir, id: entry.id })
+}
+
+/// Operazioni che tolgono la voce e tutti i suoi record (il genitore lo
+/// aggiorna il chiamante).
+fn delete_ops(t: &mut Txn, vsb: &mut [u8], d: &DelPlan, ops: &mut Vec<Op>) -> Result<()> {
+    ops.push(Op::Remove { key: d.recs.inode_key.clone() });
+    for (k, _) in &d.recs.xattrs {
+        ops.push(Op::Remove { key: k.clone() });
+    }
+    let mut pops = Vec::new();
+    release_extents(t, vsb, d.id, &d.recs, &mut pops, ops)?;
+    if d.recs.has_dsid {
+        ops.push(Op::Remove { key: key_hdr(d.id, 6).to_le_bytes().to_vec() });
+    }
+    ops.push(Op::Remove { key: d.drec_k.clone() });
+    apply_phys(t, vsb, &pops)?;
+    let o = if d.is_dir { 192 } else { 184 };
+    let n = le64(vsb, o).saturating_sub(1);
+    put64(vsb, o, n);
+    Ok(())
 }
 
 /// Cancella un file o una cartella vuota.
@@ -900,69 +1064,74 @@ pub fn delete(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let (parents, name) = split_path(path)?;
     let parent = vol.lookup(&parents.join("/"))?;
+    check_not_immutable(&vol.inode(parent)?, "cartella genitore")?;
     let entry = vol.lookup_in(parent, name)?.ok_or_else(|| Error::msg(format!("non trovato: {path}")))?;
-    let ino = vol.inode(entry.id)?;
-    let is_dir = ino.is_dir();
-    if !is_dir && !ino.is_file() {
-        bail!("{path}: solo file e cartelle si possono cancellare");
-    }
-    if ino.is_file() && ino.nlink > 1 {
-        bail!("{path}: ha più hard link, non supportato");
-    }
-    if is_dir && !vol.readdir(entry.id)?.is_empty() {
-        bail!("{path}: la cartella non è vuota");
-    }
-    let recs = gather(&vol, entry.id)?;
-    let (drec_k, _) = find_drec(&vol, parent, &entry.name)?;
+    let plan = plan_delete(&vol, parent, &entry, path)?;
     let mut parent_val = parent_inode_val(&vol, parent)?;
-    let id = entry.id;
     run_txn(c, &vol, &mut |t, vsb| {
         let now = now_ns();
-        let mut ops = vec![Op::Remove { key: recs.inode_key.clone() }];
-        for (k, _) in &recs.xattrs {
-            ops.push(Op::Remove { key: k.clone() });
-        }
-        let mut pops = Vec::new();
-        release_extents(t, vsb, id, &recs, &mut pops, &mut ops)?;
-        if recs.has_dsid {
-            ops.push(Op::Remove { key: key_hdr(id, 6).to_le_bytes().to_vec() });
-        }
-        ops.push(Op::Remove { key: drec_k.clone() });
+        let mut ops = Vec::new();
+        delete_ops(t, vsb, &plan, &mut ops)?;
         touch_parent(&mut parent_val, -1, now);
         ops.push(Op::Insert { key: key_hdr(parent, 3).to_le_bytes().to_vec(), val: parent_val.clone() });
-        apply_phys(t, vsb, &pops)?;
-        let o = if is_dir { 192 } else { 184 };
-        let n = le64(vsb, o).saturating_sub(1);
-        put64(vsb, o, n);
         Ok(ops)
     })
 }
 
 /// Rinomina o sposta `from` in `to` (la destinazione non deve esistere).
 pub fn rename(c: &Container, vol_idx: usize, from: &str, to: &str) -> Result<()> {
+    rename_opts(c, vol_idx, from, to, false)
+}
+
+/// Rinomina o sposta `from` in `to`. Con `replace` un file già presente in
+/// `to` viene cancellato nella stessa transazione (mai due transazioni).
+pub fn rename_opts(c: &Container, vol_idx: usize, from: &str, to: &str, replace: bool) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let (pa, na) = split_path(from)?;
     let (pb, nb) = split_path(to)?;
-    if nb.len() > 255 || nb.contains(['/', '\0']) {
+    if nb.len() > 255 || nb.contains(['/', ' ']) {
         bail!("nome non valido: {nb}");
     }
     let parent_a = vol.lookup(&pa.join("/"))?;
     let parent_b = vol.lookup(&pb.join("/"))?;
-    if !vol.inode(parent_b)?.is_dir() {
+    let pino_b = vol.inode(parent_b)?;
+    if !pino_b.is_dir() {
         bail!("la destinazione non è in una cartella");
     }
+    check_not_immutable(&vol.inode(parent_a)?, "cartella di origine")?;
+    check_not_immutable(&pino_b, "cartella di destinazione")?;
     let entry = vol.lookup_in(parent_a, na)?.ok_or_else(|| Error::msg(format!("non trovato: {from}")))?;
+    let ino = vol.inode(entry.id)?;
+    check_not_immutable(&ino, from)?;
+    if !ino.is_dir() && ino.nlink > 1 {
+        bail!("{from}: ha più hard link, rinomina non supportata");
+    }
+    let mut del: Option<DelPlan> = None;
     if let Some(e) = vol.lookup_in(parent_b, nb)? {
         if !(e.id == entry.id && parent_a == parent_b) {
-            bail!("esiste già: {to}");
+            if e.id == entry.id {
+                bail!("esiste già: {to}");
+            }
+            if !replace {
+                bail!("esiste già: {to}");
+            }
+            if !vol.inode(e.id)?.is_file() {
+                bail!("{to}: solo un file si può sostituire con una rinomina");
+            }
+            del = Some(plan_delete(&vol, parent_b, &e, to)?);
         }
     }
-    if vol.inode(entry.id)?.is_dir() {
+    if ino.is_dir() {
         // una cartella non può finire dentro se stessa
         let mut cur = parent_b;
+        let mut steps = 0u32;
         while cur != crate::volume::ROOT_DIR_ID && cur != 1 {
             if cur == entry.id {
                 bail!("impossibile spostare una cartella dentro se stessa");
+            }
+            steps += 1;
+            if steps > MAX_DEPTH {
+                bail!("catena di cartelle troppo lunga o circolare: rinomina rifiutata");
             }
             cur = vol.inode(cur)?.parent;
         }
@@ -976,20 +1145,25 @@ pub fn rename(c: &Container, vol_idx: usize, from: &str, to: &str) -> Result<()>
     let mut pvb = if parent_a == parent_b { Vec::new() } else { parent_inode_val(&vol, parent_b)? };
     let nb = nb.to_string();
     let id = entry.id;
-    run_txn(c, &vol, &mut |_t, _vsb| {
+    run_txn(c, &vol, &mut |t, vsb| {
         let now = now_ns();
+        let mut ops = Vec::new();
+        let removed = if let Some(d) = del.as_ref() {
+            delete_ops(t, vsb, d, &mut ops)?;
+            1
+        } else {
+            0
+        };
         let mut iv = edit_inode(&recs_inode, Some(&nb), None, now, false);
         put64(&mut iv, 0, parent_b);
-        let mut ops = vec![
-            Op::Remove { key: drec_k.clone() },
-            Op::Insert { key: drec_key(&vol, parent_b, &nb), val: drec_v.clone() },
-            Op::Insert { key: key_hdr(id, 3).to_le_bytes().to_vec(), val: iv },
-        ];
+        ops.push(Op::Remove { key: drec_k.clone() });
+        ops.push(Op::Insert { key: drec_key(&vol, parent_b, &nb), val: drec_v.clone() });
+        ops.push(Op::Insert { key: key_hdr(id, 3).to_le_bytes().to_vec(), val: iv });
         if parent_a == parent_b {
-            touch_parent(&mut pva, 0, now);
+            touch_parent(&mut pva, -removed, now);
         } else {
             touch_parent(&mut pva, -1, now);
-            touch_parent(&mut pvb, 1, now);
+            touch_parent(&mut pvb, 1 - removed, now);
             ops.push(Op::Insert { key: key_hdr(parent_b, 3).to_le_bytes().to_vec(), val: pvb.clone() });
         }
         ops.push(Op::Insert { key: key_hdr(parent_a, 3).to_le_bytes().to_vec(), val: pva.clone() });
@@ -1013,7 +1187,9 @@ pub fn write_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Res
     if !ino.is_file() || ino.nlink > 1 || ino.is_compressed() {
         bail!("{path}: non è un file semplice (cartella, link o file compresso): non supportato");
     }
-    let recs = gather(&vol, entry.id)?;
+    check_not_immutable(&ino, path)?;
+    check_stream_exclusive(&vol, &ino, path)?;
+    let recs = gather(&vol, &ino)?;
     let id = entry.id;
     let bs = c.block_size;
     run_txn(c, &vol, &mut |t, vsb| {
@@ -1054,6 +1230,8 @@ pub fn append_file(c: &Container, vol_idx: usize, path: &str, offset: u64, data:
     if !ino.is_file() || ino.nlink > 1 || ino.is_compressed() {
         bail!("{path}: non è un file semplice: non supportato");
     }
+    check_not_immutable(&ino, path)?;
+    check_stream_exclusive(&vol, &ino, path)?;
     let disk_size = vol.file_size(&ino).unwrap_or(ino.size);
     if disk_size != offset {
         bail!("append: il file su disco è lungo {disk_size}, atteso {offset}");
@@ -1061,7 +1239,7 @@ pub fn append_file(c: &Container, vol_idx: usize, path: &str, offset: u64, data:
     let id = entry.id;
     let inode_val = parent_inode_val(&vol, id)?;
     let mut has_dsid = false;
-    vol.records(id, 6, &mut |_, _| {
+    vol.records(ino.private_id, 6, &mut |_, _| {
         has_dsid = true;
         Ok(())
     })?;
@@ -1197,9 +1375,11 @@ pub fn mkdir(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
         bail!("nome non valido: {name}");
     }
     let parent = vol.lookup(&parents.join("/"))?;
-    if !vol.inode(parent)?.is_dir() {
+    let pino = vol.inode(parent)?;
+    if !pino.is_dir() {
         bail!("{} non è una cartella", parents.join("/"));
     }
+    check_not_immutable(&pino, "cartella genitore")?;
     if vol.lookup_in(parent, name)?.is_some() {
         bail!("esiste già: {path}");
     }
@@ -1209,6 +1389,9 @@ pub fn mkdir(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
         Ok(())
     })?;
     let mut parent_val = parent_val.ok_or_else(|| Error::msg("inode del genitore non trovato"))?;
+    if parent_val.len() < 92 {
+        bail!("record dell'inode {parent} troppo corto");
+    }
     let name = name.to_string();
     run_txn(c, &vol, &mut |_t, vsb| {
         let now = now_ns();
@@ -1233,4 +1416,30 @@ pub fn mkdir(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
             Op::Insert { key: key_hdr(parent, 3).to_le_bytes().to_vec(), val: parent_val.clone() },
         ])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::Inode;
+
+    #[test]
+    fn flag_bsd_bloccanti() {
+        for f in [0x2u32, 0x4, 0x2_0000, 0x4_0000] {
+            let ino = Inode { bsd_flags: f, ..Default::default() };
+            assert!(check_not_immutable(&ino, "x").is_err(), "flag {f:#x}");
+        }
+        let ino = Inode { bsd_flags: 0x20 | 0x8000, ..Default::default() };
+        assert!(check_not_immutable(&ino, "x").is_ok());
+    }
+
+    #[test]
+    fn uuid_e_inode_scritti() {
+        assert!(parse_uuid("00112233-4455-6677-8899-aabbccddeeff").is_ok());
+        assert!(parse_uuid("0011").is_err());
+        // i file creati da noi hanno private_id == id e nessun flag di clone
+        let v = file_inode_value(2, 40, "a.txt", 1, 10, 4096);
+        assert_eq!(le64(&v, 8), 40);
+        assert_eq!(le64(&v, 48) & (INODE_WAS_CLONED | INODE_WAS_EVER_CLONED), 0);
+    }
 }

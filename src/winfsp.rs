@@ -1157,14 +1157,18 @@ unsafe extern "system" fn cb_rename(
                 return STATUS_ACCESS_DENIED; // cambio di sole maiuscole: non supportato
             }
             match f.inode(tid) {
-                Ok(t) if t.is_file() => {}
+                Ok(t) if t.is_file() => {
+                    if let Some(r) = f.write_block(&t) {
+                        eprintln!("sostituzione rifiutata: {to} ({r})");
+                        return STATUS_ACCESS_DENIED;
+                    }
+                }
                 _ => return STATUS_ACCESS_DENIED,
             }
-            if let Err(e) = f.with_write(|c, vi| crate::write::delete(c, vi, &ato)) {
-                return write_err(e);
-            }
         }
-        if let Err(e) = f.with_write(|c, vi| crate::write::rename(c, vi, &afrom, &ato)) {
+        // Sostituzione e rinomina in un'unica transazione.
+        let replace_target = existing.is_some();
+        if let Err(e) = f.with_write(|c, vi| crate::write::rename_opts(c, vi, &afrom, &ato, replace_target)) {
             return write_err(e);
         }
         *h.path.lock().unwrap() = to;
