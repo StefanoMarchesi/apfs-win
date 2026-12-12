@@ -524,6 +524,22 @@ pub fn run_txn(
         return Err(e);
     }
 
+    // Stato dello spaceman: indirizzi definitivi (copy-on-write di bitmap e
+    // CIB se possibile) e blocchi da scrivere, tutto prima di scrivere.
+    let allow_cow = std::env::var_os("APFSREAD_SPACEMAN_INPLACE").is_none();
+    t.space.prepare_commit(allow_cow)?;
+    let (sm_before, sm_after) = t.space.commit_blocks(xid)?;
+    // Difesa: i blocchi dello spaceman non devono coincidere con nodi o dati
+    // scritti in questa transazione.
+    for (p, _) in sm_before.iter().chain(sm_after.iter()) {
+        let byte = p.saturating_mul(c.block_size);
+        if t.pending.contains_key(p)
+            || t.data.iter().any(|(off, d)| byte >= *off && byte < off + d.len() as u64)
+        {
+            bail!("blocco {p} dello spaceman coincide con dati della transazione: errore interno, niente scritto");
+        }
+    }
+
     // 5. checkpoint: nuovi oggetti ephemeral, mappa e superblock
     let new_desc_idx = (cp.desc_idx + cp.desc_len) % cp.desc_blocks;
     let new_data_idx = (cp.data_idx + cp.data_len) % cp.data_blocks;
@@ -587,8 +603,8 @@ pub fn run_txn(
         dev.write_at_raw(*off, d)?;
     }
     dev.flush()?;
-    for (p, b) in t.space.blocks_alloc_only(xid)? {
-        dev.write_block(p, &b)?;
+    for (p, b) in &sm_before {
+        dev.write_block(*p, b)?;
     }
     dev.flush()?;
     for (p, b) in &eph {
@@ -598,15 +614,19 @@ pub fn run_txn(
     dev.flush()?;
     dev.write_block(sb_new, &nsb)?;
     dev.flush()?;
-    for (p, b) in t.space.blocks_final(xid)? {
-        dev.write_block(p, &b)?;
+    // Solo nel modo "sul posto": le liberazioni dopo il superblock.
+    for (p, b) in &sm_after {
+        dev.write_block(*p, b)?;
     }
-    dev.flush()?;
+    if !sm_after.is_empty() {
+        dev.flush()?;
+    }
     println!(
-        "transazione {xid} completata: {} blocchi scritti, {} allocati, {} liberati",
+        "transazione {xid} completata: {} blocchi scritti, {} allocati, {} liberati, spaceman {}",
         t.pending.len(),
         t.space.allocated_this_txn().len(),
-        t.space.freed_this_txn().len()
+        t.space.freed_this_txn().len(),
+        if t.space.is_cow() { "copy-on-write" } else { "sul posto" }
     );
     Ok(())
 }

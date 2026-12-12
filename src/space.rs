@@ -9,9 +9,18 @@
 //!   byte @40 (xid, addr, block_count, free_count, bitmap_addr).
 //! - Bitmap: bit grezzi, LSB-first, 1 = in uso.
 //!
-//! Bitmap e CIB modificati si scrivono in place; la sicurezza in caso di
-//! crash viene dall'ordine: fase A (solo allocazioni) prima del superblock,
-//! fase B (stato finale) dopo.
+//! Scrittura dello stato (C2). Due modi, scelti da `prepare_commit`:
+//! - copy-on-write (predefinito quando possibile): ogni bitmap di zona e
+//!   ogni CIB modificati vanno in blocchi NUOVI del pool interno; i vecchi
+//!   si segnano liberi nella nuova versione della bitmap del pool (che a sua
+//!   volta va in un nuovo slot dell'anello). Tutto si scrive prima del
+//!   superblock e nessun blocco usato dal checkpoint corrente viene
+//!   sovrascritto: se la scrittura si interrompe, il vecchio checkpoint resta
+//!   intatto e coerente. Dopo il superblock non si scrive più nulla.
+//! - sul posto (ripiego: niente pool interno, blocchi fuori dal pool, pool
+//!   quasi pieno, o APFSREAD_SPACEMAN_INPLACE): bitmap e CIB riscritti nello
+//!   stesso blocco; fase A (solo allocazioni) prima del superblock, fase B
+//!   (stato finale) dopo.
 #![allow(dead_code)]
 
 use crate::bail;
@@ -56,6 +65,13 @@ pub struct Space {
     cursor_bit: usize,
     free_total: u64,
     pool: Option<Pool>,
+    /// `prepare_commit` già eseguito (indirizzi definitivi decisi).
+    prepared: bool,
+    /// Copy-on-write di bitmap e CIB (vedi l'intestazione del modulo).
+    cow: bool,
+    /// Indirizzi in uso nel checkpoint corrente (CIB, bitmap delle zone,
+    /// slot della bitmap del pool): in modo copy-on-write non si scrivono mai.
+    old_addrs: HashSet<u64>,
 }
 
 /// Pool interno dello spaceman: contiene i blocchi di bitmap delle zone e i
@@ -71,8 +87,51 @@ struct Pool {
     off_xid: usize,
     off_slot: usize,
     off_next: usize,
+    /// Bitmap del pool: stato caricato + blocchi presi in questa transazione.
+    /// I blocchi liberati (`freed`) restano segnati qui fino alla fine, così
+    /// non vengono riusati nella stessa transazione.
     bits: Vec<u8>,
     dirty: bool,
+    /// Blocchi del pool presi in questa transazione.
+    new_blocks: HashSet<u64>,
+    /// Blocchi del pool da segnare liberi nella nuova versione della bitmap.
+    freed: Vec<u64>,
+}
+
+impl Pool {
+    fn contains(&self, paddr: u64) -> bool {
+        paddr >= self.ip_base && paddr - self.ip_base < self.ip_count && ((paddr - self.ip_base) as usize) / 8 < self.bits.len()
+    }
+
+    fn limit(&self) -> usize {
+        (self.ip_count as usize).min(self.bits.len() * 8)
+    }
+
+    fn free_count(&self) -> usize {
+        (0..self.limit()).filter(|&i| !bit(&self.bits, i)).count()
+    }
+
+    /// Prende un blocco libero del pool (mai uno liberato in questa transazione).
+    fn alloc(&mut self) -> Result<u64> {
+        let Some(i) = (0..self.limit()).find(|&i| !bit(&self.bits, i)) else {
+            bail!("pool interno esaurito");
+        };
+        self.bits[i / 8] |= 1 << (i % 8);
+        self.dirty = true;
+        let b = self.ip_base + i as u64;
+        self.new_blocks.insert(b);
+        Ok(b)
+    }
+
+    /// Bitmap del pool da scrivere: con le liberazioni applicate.
+    fn final_bits(&self) -> Vec<u8> {
+        let mut b = self.bits.clone();
+        for &p in &self.freed {
+            let i = (p - self.ip_base) as usize;
+            b[i / 8] &= !(1 << (i % 8));
+        }
+        b
+    }
 }
 
 const SM_IP_HEAD: usize = 320;
@@ -145,7 +204,15 @@ impl Space {
         }
         let pool = Self::load_pool(dev, sm_block);
         Self::check_bitmaps(&chunks, pool.as_ref())?;
+        let mut old_addrs: HashSet<u64> = cib_addrs.iter().copied().collect();
+        old_addrs.extend(chunks.iter().map(|c| c.bitmap_addr).filter(|&a| a != 0));
+        if let Some(p) = pool.as_ref() {
+            old_addrs.insert(p.bm_base + p.slot0 as u64);
+        }
         Ok(Space {
+            prepared: false,
+            cow: false,
+            old_addrs,
             sm: sm_block.to_vec(),
             bpc,
             cpc,
@@ -217,7 +284,22 @@ impl Space {
             return None;
         }
         let bits = dev.block(bm_base + slot0 as u64).ok()?.as_ref().clone();
-        Some(Pool { ip_base, ip_count, bm_base, slot0, head0: head, tail0: tail, next0, off_xid, off_slot, off_next, bits, dirty: false })
+        Some(Pool {
+            ip_base,
+            ip_count,
+            bm_base,
+            slot0,
+            head0: head,
+            tail0: tail,
+            next0,
+            off_xid,
+            off_slot,
+            off_next,
+            bits,
+            dirty: false,
+            new_blocks: HashSet::new(),
+            freed: Vec::new(),
+        })
     }
 
     /// Nuovo stato dell'anello dopo aver riscritto la bitmap del pool:
@@ -282,13 +364,7 @@ impl Space {
         let Some(pool) = self.pool.as_mut() else {
             bail!("nessun blocco libero e pool interno non disponibile");
         };
-        let limit = (pool.ip_count as usize).min(pool.bits.len() * 8);
-        let Some(i) = (0..limit).find(|&i| !bit(&pool.bits, i)) else {
-            bail!("pool interno esaurito");
-        };
-        pool.bits[i / 8] |= 1 << (i % 8);
-        pool.dirty = true;
-        let b = pool.ip_base + i as u64;
+        let b = pool.alloc()?;
         let free = self.chunks[k].block_count;
         self.chunks[k].bitmap_addr = b;
         self.chunks[k].free = free;
@@ -298,7 +374,15 @@ impl Space {
         Ok(true)
     }
 
+    fn check_not_prepared(&self) -> Result<()> {
+        if self.prepared {
+            bail!("spaceman: modifica dopo prepare_commit: errore interno");
+        }
+        Ok(())
+    }
+
     pub fn alloc(&mut self, dev: &Device) -> Result<u64> {
+        self.check_not_prepared()?;
         match self.alloc_existing(dev) {
             Ok(p) => Ok(p),
             Err(e) => {
@@ -346,6 +430,7 @@ impl Space {
     /// bitmap). Restituisce (primo blocco, quanti blocchi): può essere meno di
     /// `want` se non c'è una striscia libera abbastanza lunga.
     pub fn alloc_run(&mut self, dev: &Device, want: u64) -> Result<(u64, u64)> {
+        self.check_not_prepared()?;
         let n = self.chunks.len();
         let mut best: Option<(usize, usize, usize)> = None; // (chunk, bit iniziale, lunghezza)
         'outer: for step in 0..n {
@@ -403,7 +488,7 @@ impl Space {
     /// Restituisce un blocco allocato in questa stessa transazione (nodo nuovo
     /// poi svuotato): torna libero subito, come se non fosse mai stato preso.
     pub fn unalloc(&mut self, paddr: u64) {
-        if !self.alloc_set.remove(&paddr) {
+        if self.prepared || !self.alloc_set.remove(&paddr) {
             return;
         }
         let Some(k) = self.chunk_of(paddr) else { return };
@@ -416,6 +501,7 @@ impl Space {
         self.free_total += 1;
     }
     pub fn free(&mut self, dev: &Device, paddr: u64) -> Result<()> {
+        self.check_not_prepared()?;
         let Some(k) = self.chunk_of(paddr) else {
             bail!("blocco {paddr} fuori da ogni chunk");
         };
@@ -452,6 +538,83 @@ impl Space {
         self.free_total
     }
 
+    /// Zone toccate da questa transazione (allocazioni o liberazioni).
+    fn touched(&self) -> BTreeSet<usize> {
+        let mut t = self.alloc_chunks.clone();
+        t.extend(self.free_chunks.iter().copied());
+        t
+    }
+
+    /// Decide come scrivere lo stato (vedi l'intestazione del modulo) e, in
+    /// copy-on-write, sceglie i nuovi blocchi del pool per le bitmap e i CIB
+    /// toccati. Va chiamato una volta, dopo l'ultima allocazione/liberazione
+    /// e prima di `commit_blocks` e `spaceman_block`.
+    pub fn prepare_commit(&mut self, allow_cow: bool) -> Result<()> {
+        if self.prepared {
+            return Ok(());
+        }
+        self.prepared = true;
+        self.cow = false;
+        let touched = self.touched();
+        let cis: BTreeSet<usize> = touched.iter().map(|k| k / self.cpc).collect();
+        let Some(pool) = self.pool.as_mut() else { return Ok(()) };
+        if !allow_cow {
+            return Ok(());
+        }
+        // Bitmap da spostare: quelle delle zone toccate non attivate ora.
+        let moving: Vec<usize> = touched.iter().copied().filter(|&k| !pool.new_blocks.contains(&self.chunks[k].bitmap_addr)).collect();
+        let all_in_pool = moving.iter().all(|&k| pool.contains(self.chunks[k].bitmap_addr))
+            && cis.iter().all(|&ci| pool.contains(self.cib_addrs[ci]));
+        if !all_in_pool {
+            eprintln!("spaceman: bitmap o CIB fuori dal pool interno: scrittura sul posto");
+            return Ok(());
+        }
+        let need = moving.len() + cis.len();
+        if pool.free_count() < need + 8 {
+            eprintln!("spaceman: pool interno quasi pieno ({} liberi, servono {need}): scrittura sul posto", pool.free_count());
+            return Ok(());
+        }
+        for k in moving {
+            let old = self.chunks[k].bitmap_addr;
+            let new = pool.alloc()?;
+            pool.freed.push(old);
+            self.chunks[k].bitmap_addr = new;
+        }
+        for ci in cis {
+            let old = self.cib_addrs[ci];
+            let new = pool.alloc()?;
+            pool.freed.push(old);
+            self.cib_addrs[ci] = new;
+        }
+        self.cow = true;
+        Ok(())
+    }
+
+    /// Lo stato è scritto in copy-on-write?
+    pub fn is_cow(&self) -> bool {
+        self.cow
+    }
+
+    /// Blocchi dello spaceman da scrivere prima e dopo il superblock.
+    /// In copy-on-write tutto va prima (stato finale in blocchi nuovi) e si
+    /// controlla che nessun blocco del checkpoint corrente venga toccato.
+    pub fn commit_blocks(&self, xid: u64) -> Result<(Vec<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>)> {
+        if !self.prepared {
+            bail!("spaceman: commit_blocks senza prepare_commit: errore interno");
+        }
+        if !self.cow {
+            return Ok((self.build(xid, false)?, self.build(xid, true)?));
+        }
+        let out = self.build(xid, true)?;
+        let mut seen = HashSet::new();
+        for (p, _) in &out {
+            if self.old_addrs.contains(p) || !seen.insert(*p) {
+                bail!("spaceman: il blocco {p} è usato dal checkpoint corrente o scritto due volte: errore interno, niente scritto");
+            }
+        }
+        Ok((out, Vec::new()))
+    }
+
     pub fn blocks_alloc_only(&self, xid: u64) -> Result<Vec<(u64, Vec<u8>)>> {
         self.build(xid, false)
     }
@@ -468,7 +631,10 @@ impl Space {
         let mut out = Vec::new();
         if let Some(p) = self.pool.as_ref().filter(|p| p.dirty) {
             let (new, ..) = Self::pool_plan(p);
-            out.push((p.bm_base + new as u64, p.bits.clone()));
+            if new == p.slot0 {
+                bail!("spaceman: il nuovo slot della bitmap del pool coincide con quello corrente");
+            }
+            out.push((p.bm_base + new as u64, p.final_bits()));
         }
         let mut cib_upd: std::collections::BTreeMap<usize, Vec<u8>> = Default::default();
         for &k in &touched {
@@ -490,6 +656,10 @@ impl Space {
             out.push((self.chunks[k].bitmap_addr, bm));
         }
         for (ci, mut cib) in cib_upd {
+            if self.cow {
+                // Oggetto fisico: l'oid è l'indirizzo del blocco.
+                cib[8..16].copy_from_slice(&self.cib_addrs[ci].to_le_bytes());
+            }
             cib[16..24].copy_from_slice(&xid.to_le_bytes());
             seal(&mut cib);
             out.push((self.cib_addrs[ci], cib));
@@ -507,6 +677,13 @@ impl Space {
             b[p.off_slot..p.off_slot + 2].copy_from_slice(&new.to_le_bytes());
             for (i, n) in next.iter().enumerate() {
                 b[p.off_next + i * 2..p.off_next + i * 2 + 2].copy_from_slice(&n.to_le_bytes());
+            }
+        }
+        if self.cow {
+            // Nuovi indirizzi dei CIB (stessa posizione letta in `load`).
+            let off = le32(&b, SM_DEV0 + 32) as usize;
+            for (i, a) in self.cib_addrs.iter().enumerate() {
+                b[off + i * 8..off + i * 8 + 8].copy_from_slice(&a.to_le_bytes());
             }
         }
         b[16..24].copy_from_slice(&xid.to_le_bytes());
@@ -760,6 +937,255 @@ mod tests {
         let mut dev = Device::open(img.path.to_str().unwrap(), 0).unwrap();
         dev.set_block_size(BS as u64);
         assert!(load_err(&dev, &img.sm).contains("stessa bitmap"));
+    }
+
+    // ------------------------------------------------ C2: copy-on-write
+
+    /// Immagine con pool interno, due CIB e quattro zone da 64 blocchi:
+    /// - slot della bitmap del pool: blocchi 4, 5, 6 (corrente 0 -> 4;
+    ///   lista libera 1 -> 2);
+    /// - pool interno: blocchi 8..28; CIB0 = 8 (zone 0, 1), CIB1 = 9
+    ///   (zone 2, 3); bitmap: zona 0 = 10, zona 1 = 11, zona 2 = 12, zona 3
+    ///   senza bitmap (da attivare);
+    /// - liberi: zona 0 36, zona 1 28, zona 2 3, zona 3 64.
+    fn pool_img() -> (Vec<u8>, Vec<u8>) {
+        let mut file = vec![0u8; 32 * BS];
+        let mut bms = [vec![0u8; BS], vec![0u8; BS], vec![0u8; BS]];
+        setbits(&mut bms[0], 0..24);
+        setbits(&mut bms[0], 30..34);
+        setbits(&mut bms[1], 0..36);
+        setbits(&mut bms[2], 0..64);
+        for i in [22usize, 23, 62] {
+            bms[2][i / 8] &= !(1 << (i % 8));
+        }
+        for (j, b) in bms.iter().enumerate() {
+            file[(10 + j) * BS..(11 + j) * BS].copy_from_slice(b);
+        }
+        let infos = [[(0u64, 36u32, 10u64), (64, 28, 11)], [(128, 3, 12), (192, 64, 0)]];
+        for (ci, pair) in infos.iter().enumerate() {
+            let pa = 8 + ci;
+            let mut cib = vec![0u8; BS];
+            cib[8..16].copy_from_slice(&(pa as u64).to_le_bytes());
+            cib[16..24].copy_from_slice(&5u64.to_le_bytes());
+            cib[24..28].copy_from_slice(&OT_CIB.to_le_bytes());
+            cib[32..36].copy_from_slice(&(ci as u32).to_le_bytes());
+            cib[36..40].copy_from_slice(&2u32.to_le_bytes());
+            for (j, (a, f, bmp)) in pair.iter().enumerate() {
+                let o = CIB_HDR + j * CI_SIZE;
+                cib[o..o + 8].copy_from_slice(&5u64.to_le_bytes());
+                cib[o + 8..o + 16].copy_from_slice(&a.to_le_bytes());
+                cib[o + 16..o + 20].copy_from_slice(&BPC.to_le_bytes());
+                cib[o + 20..o + 24].copy_from_slice(&f.to_le_bytes());
+                cib[o + 24..o + 32].copy_from_slice(&bmp.to_le_bytes());
+            }
+            seal(&mut cib);
+            file[pa * BS..(pa + 1) * BS].copy_from_slice(&cib);
+        }
+        file[4 * BS] = 0b1_1111; // pool: blocchi 8..12 in uso
+
+        let mut sm = vec![0u8; BS];
+        sm[16..24].copy_from_slice(&5u64.to_le_bytes());
+        sm[24..28].copy_from_slice(&5u32.to_le_bytes());
+        sm[32..36].copy_from_slice(&(BS as u32).to_le_bytes());
+        sm[36..40].copy_from_slice(&BPC.to_le_bytes());
+        sm[40..44].copy_from_slice(&2u32.to_le_bytes()); // chunks_per_cib
+        sm[44..48].copy_from_slice(&16u32.to_le_bytes());
+        sm[48..56].copy_from_slice(&256u64.to_le_bytes());
+        sm[56..64].copy_from_slice(&4u64.to_le_bytes());
+        sm[64..68].copy_from_slice(&2u32.to_le_bytes());
+        sm[72..80].copy_from_slice(&(36u64 + 28 + 3 + 64).to_le_bytes());
+        sm[80..84].copy_from_slice(&200u32.to_le_bytes());
+        sm[200..208].copy_from_slice(&8u64.to_le_bytes());
+        sm[208..216].copy_from_slice(&9u64.to_le_bytes());
+        sm[152..160].copy_from_slice(&20u64.to_le_bytes()); // ip_block_count: 8..28
+        sm[160..164].copy_from_slice(&1u32.to_le_bytes());
+        sm[164..168].copy_from_slice(&3u32.to_le_bytes()); // 3 slot
+        sm[168..176].copy_from_slice(&4u64.to_le_bytes());
+        sm[176..184].copy_from_slice(&8u64.to_le_bytes());
+        sm[SM_IP_HEAD..SM_IP_HEAD + 2].copy_from_slice(&1u16.to_le_bytes());
+        sm[SM_IP_HEAD + 2..SM_IP_HEAD + 4].copy_from_slice(&2u16.to_le_bytes());
+        sm[324..328].copy_from_slice(&400u32.to_le_bytes());
+        sm[328..332].copy_from_slice(&408u32.to_le_bytes());
+        sm[332..336].copy_from_slice(&416u32.to_le_bytes());
+        sm[408..410].copy_from_slice(&0u16.to_le_bytes());
+        sm[416..422].copy_from_slice(&[0xff, 0xff, 2, 0, 0xff, 0xff]);
+        seal(&mut sm);
+        (file, sm)
+    }
+
+    /// Scrive `data` più `blocks` in un file temporaneo e lo apre.
+    fn disk(data: &[u8], blocks: &[(u64, Vec<u8>)], name: &str) -> (Img, Vec<u8>) {
+        let mut d = data.to_vec();
+        for (pa, b) in blocks {
+            d[*pa as usize * BS..(*pa as usize + 1) * BS].copy_from_slice(b);
+        }
+        let path = std::env::temp_dir().join(format!("apfs_space_cow_{name}_{}.img", std::process::id()));
+        std::fs::write(&path, &d).unwrap();
+        let mut dev = Device::open(path.to_str().unwrap(), 0).unwrap();
+        dev.set_block_size(BS as u64);
+        (Img { path, sm: vec![], dev }, d)
+    }
+
+    fn blk(d: &[u8], pa: u64) -> &[u8] {
+        &d[pa as usize * BS..(pa as usize + 1) * BS]
+    }
+
+    /// Indirizzi in uso nello stato descritto da `sm` (CIB, bitmap, slot del pool).
+    fn referenced(sp: &Space) -> HashSet<u64> {
+        let p = sp.pool.as_ref().unwrap();
+        let mut s: HashSet<u64> = sp.cib_addrs.iter().copied().collect();
+        s.extend(sp.chunks.iter().map(|c| c.bitmap_addr).filter(|&a| a != 0));
+        s.insert(p.bm_base + p.slot0 as u64);
+        s
+    }
+
+    /// Coerenza completa di uno stato appena caricato.
+    fn coerente(sp: &Space, dev: &Device, sm: &[u8], xid_cib: Option<u64>) -> Vec<u32> {
+        assert!(checksum_ok(sm));
+        let r = recount(sp, dev);
+        for (ci, &pa) in sp.cib_addrs.iter().enumerate() {
+            let cib = dev.block(pa).unwrap();
+            assert!(checksum_ok(&cib), "CIB {ci}");
+            assert_eq!(le64(&cib, 8), pa, "oid del CIB {ci} = indirizzo");
+            if let Some(x) = xid_cib {
+                assert!(le64(&cib, 16) <= x);
+            }
+            for j in 0..le32(&cib, 36) as usize {
+                let k = ci * sp.cpc + j;
+                assert_eq!(le32(&cib, CIB_HDR + j * CI_SIZE + 20), r[k], "free della zona {k} nel CIB");
+            }
+        }
+        assert_eq!(r.iter().map(|&x| x as u64).sum::<u64>(), le64(sm, 72), "free_count dello spaceman");
+        // Il pool segna in uso esattamente CIB e bitmap referenziati.
+        let p = sp.pool.as_ref().unwrap();
+        let mut in_use = HashSet::new();
+        for i in 0..p.limit() {
+            if bit(&p.bits, i) {
+                in_use.insert(p.ip_base + i as u64);
+            }
+        }
+        let mut want = referenced(sp);
+        want.remove(&(p.bm_base + p.slot0 as u64));
+        assert_eq!(in_use, want, "bitmap del pool");
+        r
+    }
+
+    /// Una transazione in copy-on-write: `edit` alloca e libera; poi si
+    /// simula l'interruzione dopo ogni blocco scritto (vecchio spaceman) e
+    /// infine il commit (nuovo spaceman). Restituisce il nuovo stato.
+    fn txn_cow(data: &[u8], sm: &[u8], xid: u64, name: &str, edit: &dyn Fn(&mut Space, &Device)) -> (Vec<u8>, Vec<u8>, Vec<u32>) {
+        let (img, _) = disk(data, &[], &format!("{name}-0"));
+        let before_counts = {
+            let s = Space::load(&img.dev, sm).unwrap();
+            coerente(&s, &img.dev, sm, None)
+        };
+        let mut sp = Space::load(&img.dev, sm).unwrap();
+        let old = referenced(&sp);
+        edit(&mut sp, &img.dev);
+        sp.prepare_commit(true).unwrap();
+        assert!(sp.is_cow());
+        assert!(sp.alloc(&img.dev).is_err(), "niente allocazioni dopo prepare_commit");
+        let (before, after) = sp.commit_blocks(xid).unwrap();
+        assert!(after.is_empty(), "in copy-on-write niente dopo il superblock");
+        let smb = sp.spaceman_block(xid).unwrap();
+        for (p, _) in &before {
+            assert!(!old.contains(p), "blocco {p} del checkpoint corrente sovrascritto");
+        }
+        // Interruzione dopo ogni blocco: col vecchio spaceman tutto è come prima.
+        for n in 0..=before.len() {
+            let (i, d) = disk(data, &before[..n], &format!("{name}-c{n}"));
+            let s = Space::load(&i.dev, sm).expect("il vecchio checkpoint deve restare valido");
+            assert_eq!(coerente(&s, &i.dev, sm, None), before_counts);
+            for &a in &old {
+                assert_eq!(blk(&d, a), blk(data, a), "blocco {a} cambiato");
+            }
+        }
+        // Commit.
+        let (i, d) = disk(data, &before, &format!("{name}-ok"));
+        let s = Space::load(&i.dev, &smb).expect("il nuovo stato deve caricarsi");
+        let r = coerente(&s, &i.dev, &smb, Some(xid));
+        assert_eq!(le64(&smb, 72), sp.free_count());
+        (d, smb, r)
+    }
+
+    #[test]
+    fn cow_spaceman_e_interruzioni() {
+        let (data, sm) = pool_img();
+        // T1: allocazioni nella zona 0, liberazioni nelle zone 1 e 2 (tocca
+        // entrambi i CIB).
+        let (d1, sm1, r1) = txn_cow(&data, &sm, 7, "t1", &|sp, dev| {
+            for _ in 0..3 {
+                sp.alloc(dev).unwrap();
+            }
+            sp.free(dev, 70).unwrap();
+            sp.free(dev, 130).unwrap();
+        });
+        assert_eq!(r1, vec![33, 29, 4, 64]);
+        let slot1 = u16::from_le_bytes([sm1[408], sm1[409]]);
+        assert_ne!(slot1, 0);
+
+        // T2: esaurisce le zone attive e attiva la zona 3 (il caso C2: una
+        // bitmap nuova nel pool e il CIB1 che la punta).
+        let (d2, sm2, r2) = txn_cow(&d1, &sm1, 8, "t2", &|sp, dev| {
+            let mut got = HashSet::new();
+            for _ in 0..(33 + 29 + 4 + 5) {
+                assert!(got.insert(sp.alloc(dev).unwrap()));
+            }
+            assert!(got.iter().filter(|&&p| p >= 192).count() == 5);
+            sp.free(dev, 30).unwrap();
+        });
+        assert_eq!(r2, vec![1, 0, 0, 59]);
+        assert_ne!(u16::from_le_bytes([sm2[408], sm2[409]]), slot1);
+
+        // T3 e T4: altre transazioni, l'anello degli slot gira e i blocchi
+        // del pool liberati prima si riusano.
+        let (d3, sm3, _) = txn_cow(&d2, &sm2, 9, "t3", &|sp, dev| {
+            sp.free(dev, 31).unwrap();
+            sp.free(dev, 193).unwrap();
+        });
+        let (_, sm4, r4) = txn_cow(&d3, &sm3, 10, "t4", &|sp, dev| {
+            sp.alloc(dev).unwrap();
+            sp.free(dev, 64).unwrap();
+        });
+        // dopo T3: zona 0 = 2, zona 3 = 60; T4: -1 allocato, +1 liberato
+        assert_eq!(r4.iter().sum::<u32>(), 62);
+        assert_eq!(r4[1], 1);
+        let slots: Vec<u16> = [&sm, &sm1, &sm2, &sm3, &sm4].iter().map(|s| u16::from_le_bytes([s[408], s[409]])).collect();
+        for w in slots.windows(2) {
+            assert_ne!(w[0], w[1], "slot del pool riusato subito: {slots:?}");
+        }
+    }
+
+    #[test]
+    fn sul_posto_ha_il_problema_c2_e_ripieghi() {
+        // Il vecchio modo (sul posto) con attivazione di una zona: se ci si
+        // ferma dopo la fase A il vecchio checkpoint non si carica più
+        // (bitmap libera nel pool). È il motivo del copy-on-write.
+        let (data, sm) = pool_img();
+        let (img, _) = disk(&data, &[], "inplace-0");
+        let mut sp = Space::load(&img.dev, &sm).unwrap();
+        for _ in 0..(36 + 28 + 3 + 1) {
+            sp.alloc(&img.dev).unwrap();
+        }
+        sp.prepare_commit(false).unwrap();
+        assert!(!sp.is_cow());
+        let (a, b) = sp.commit_blocks(11).unwrap();
+        assert!(!b.is_empty());
+        let (i, _) = disk(&data, &a, "inplace-a");
+        assert!(load_err(&i.dev, &sm).contains("libera nel pool"));
+
+        // Pool quasi pieno: ripiego sul posto anche se il copy-on-write è ammesso.
+        let mut small = sm.clone();
+        small[152..160].copy_from_slice(&6u64.to_le_bytes());
+        seal(&mut small);
+        let mut sp = Space::load(&img.dev, &small).unwrap();
+        sp.alloc(&img.dev).unwrap();
+        sp.prepare_commit(true).unwrap();
+        assert!(!sp.is_cow());
+
+        // Senza prepare_commit, commit_blocks rifiuta.
+        let sp = Space::load(&img.dev, &sm).unwrap();
+        assert!(sp.commit_blocks(12).is_err());
     }
 
     #[test]
