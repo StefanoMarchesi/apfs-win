@@ -278,14 +278,13 @@ impl<'c> Volume<'c> {
         Ok(out)
     }
 
-    /// Forma dei nomi usata per i confronti: Unicode NFD e, se il volume
-    /// non distingue le maiuscole, tutto minuscolo.
+    /// Forma dei nomi usata per i confronti e per l'hash: Unicode NFD e, se
+    /// il volume non distingue le maiuscole, case folding completo (come APFS).
     pub fn norm(&self, s: &str) -> String {
-        let n: String = s.nfd().collect();
         if self.case_insensitive {
-            n.to_lowercase()
+            crate::casefold::fold_nfd(s)
         } else {
-            n
+            s.nfd().collect()
         }
     }
 

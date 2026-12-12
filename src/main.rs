@@ -1,4 +1,5 @@
 mod btree;
+mod casefold;
 mod compress;
 mod container;
 mod copy;
