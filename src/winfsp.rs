@@ -619,10 +619,12 @@ impl Handle {
     /// il buffer, convalida (solo alla prima modifica) e carica il contenuto
     /// attuale se serve. Restituisce lo stato NTSTATUS in caso di errore.
     fn prepare(&self, w: &mut WBuf, want: u64) -> std::result::Result<(), i32> {
-        self.claim()?;
+        // Prima i controlli, poi il possesso del buffer: un rifiuto non deve
+        // bloccare gli altri handle.
         if !w.dirty {
             self.validate_write()?;
         }
+        self.claim()?;
         self.load_buf(w, want).map_err(|e| {
             if e.0.starts_with(TOO_BIG) {
                 eprintln!("{e}");
@@ -715,12 +717,16 @@ impl Handle {
             let ap = self.apfs_path_now()?;
             let id = Some(self.ino.id);
             let data = w.data.as_deref().unwrap_or(&[]);
+            let dlen = data.len() as u64;
             f.with_write(|c, vi| crate::write::write_file_expect(c, vi, &ap, data, id))?;
-            w.dirty = false;
+            // Una dimensione dichiarata (SetEndOfFile) oltre i dati scritti
+            // si completa solo alla scrittura finale: resta da fare.
+            w.dirty = w.eof > dlen;
             return Ok(());
         }
         self.stream_out(&mut w, last)?;
-        w.dirty = !last && w.data.as_ref().is_some_and(|d| !d.is_empty());
+        let have = w.base + w.data.as_ref().map_or(0, |d| d.len() as u64);
+        w.dirty = !last && (w.data.as_ref().is_some_and(|d| !d.is_empty()) || w.eof > have);
         Ok(())
     }
 }
@@ -1361,13 +1367,13 @@ unsafe extern "system" fn cb_overwrite(
         }
         {
             let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(s) = h.claim() {
-                return s;
-            }
             if !w.dirty {
                 if let Err(s) = h.validate_write() {
                     return s;
                 }
+            }
+            if let Err(s) = h.claim() {
+                return s;
             }
             w.data = Some(Vec::new());
             w.base = 0;
@@ -1504,13 +1510,13 @@ unsafe extern "system" fn cb_set_file_size(
         if set_alloc == 0 {
             if new_size == 0 && w.data.is_none() {
                 // Troncamento a zero: non serve caricare il contenuto.
-                if let Err(s) = h.claim() {
-                    return s;
-                }
                 if !w.dirty {
                     if let Err(s) = h.validate_write() {
                         return s;
                     }
+                }
+                if let Err(s) = h.claim() {
+                    return s;
                 }
                 w.data = Some(Vec::new());
                 w.base = 0;
@@ -1628,7 +1634,10 @@ unsafe extern "system" fn cb_rename(
         }
         // Sostituzione e rinomina in un'unica transazione.
         let replace_target = existing.is_some();
-        if let Err(e) = f.with_write(|c, vi| crate::write::rename_opts(c, vi, &afrom, &ato, replace_target)) {
+        // Gli id si ricontrollano dentro la transazione (stato riaperto):
+        // mai rinominare o sostituire un elemento diverso da quello visto qui.
+        let id = Some(h.ino.id);
+        if let Err(e) = f.with_write(|c, vi| crate::write::rename_opts_expect(c, vi, &afrom, &ato, replace_target, id, existing)) {
             return write_err(e);
         }
         *h.path.lock().unwrap_or_else(|e| e.into_inner()) = to;
@@ -1708,23 +1717,20 @@ unsafe extern "system" fn cb_set_security(_fs: *mut c_void, ctx: *mut c_void, in
 /// vecchi.
 fn read_ahead(h: &Handle, offset: u64, b: &mut [u8]) -> Result<Option<usize>> {
     let f = fs();
-    let mut tries = 0;
-    let (vol_g, ino, gen) = loop {
-        let g0 = f.writes.load(Ordering::SeqCst);
-        let ino = f.inode(h.ino.id)?;
-        let vol_g = f.vol();
-        // Col lock del volume in lettura nessuna scrittura è in corso: se il
-        // contatore non è cambiato, l'inode corrisponde a questo volume.
-        if f.writes.load(Ordering::SeqCst) == g0 {
-            break (vol_g, ino, g0);
-        }
-        drop(vol_g);
-        tries += 1;
-        if tries > 5 {
-            bail!("lettura di {}: il file cambia di continuo", h.name);
+    // Col lock del volume in lettura nessuna scrittura è in corso: contatore,
+    // cache (invalidata sotto il lock esclusivo) e volume sono coerenti.
+    let vol_g = f.vol();
+    let vol: &Volume = &vol_g;
+    let gen = f.writes.load(Ordering::SeqCst);
+    let ino = match f.inodes.get(h.ino.id) {
+        Some(i) => i,
+        None => {
+            let g0 = f.inodes.gen();
+            let i = vol.inode(h.ino.id)?;
+            f.inodes.insert(g0, h.ino.id, i.clone());
+            i
         }
     };
-    let vol: &Volume = &vol_g;
     let size = if ino.is_dir() { 0 } else { vol.file_size(&ino).unwrap_or(ino.size) };
     if offset >= size {
         return Ok(None);

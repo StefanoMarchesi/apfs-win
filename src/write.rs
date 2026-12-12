@@ -1222,6 +1222,21 @@ pub fn rename(c: &Container, vol_idx: usize, from: &str, to: &str) -> Result<()>
 /// Rinomina o sposta `from` in `to`. Con `replace` un file già presente in
 /// `to` viene cancellato nella stessa transazione (mai due transazioni).
 pub fn rename_opts(c: &Container, vol_idx: usize, from: &str, to: &str, replace: bool) -> Result<()> {
+    rename_opts_expect(c, vol_idx, from, to, replace, None, None)
+}
+
+/// Come `rename_opts`; con `expect_from` la voce `from` deve essere
+/// quell'inode, con `expect_target` l'eventuale voce in `to` da sostituire
+/// deve essere quell'inode (controlli fatti sullo stato appena riaperto).
+pub fn rename_opts_expect(
+    c: &Container,
+    vol_idx: usize,
+    from: &str,
+    to: &str,
+    replace: bool,
+    expect_from: Option<u64>,
+    expect_target: Option<u64>,
+) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let (pa, na) = split_path(from)?;
     let (pb, nb) = split_path(to)?;
@@ -1237,6 +1252,7 @@ pub fn rename_opts(c: &Container, vol_idx: usize, from: &str, to: &str, replace:
     check_not_immutable(&vol.inode(parent_a)?, "cartella di origine")?;
     check_not_immutable(&pino_b, "cartella di destinazione")?;
     let entry = vol.lookup_in(parent_a, na)?.ok_or_else(|| Error::msg(format!("non trovato: {from}")))?;
+    check_expected(entry.id, expect_from, from)?;
     let ino = vol.inode(entry.id)?;
     check_not_immutable(&ino, from)?;
     check_vol_dir_stats(&vol, parent_a, from)?;
@@ -1256,6 +1272,7 @@ pub fn rename_opts(c: &Container, vol_idx: usize, from: &str, to: &str, replace:
             if !replace {
                 bail!("esiste già: {to}");
             }
+            check_expected(e.id, expect_target, to)?;
             if !vol.inode(e.id)?.is_file() {
                 bail!("{to}: solo un file si può sostituire con una rinomina");
             }
@@ -1710,6 +1727,13 @@ mod tests {
         let f = get(&m);
         assert!(check_no_dir_stats(&f, 22, "x").is_err());
         assert!(check_no_dir_stats(&f, 20, "x").is_ok());
+    }
+
+    #[test]
+    fn inode_atteso() {
+        assert!(check_expected(5, None, "x").is_ok());
+        assert!(check_expected(5, Some(5), "x").is_ok());
+        assert!(check_expected(6, Some(5), "x").is_err());
     }
 
     #[test]
