@@ -1,40 +1,52 @@
-# Da fare (dalla revisione del codice, ramo `revisione`)
+# Da fare
 
 ## Da provare con `fsck_apfs -n` sulla chiavetta prima di fidarsi
-Vedi l'elenco nel messaggio del commit e nel resoconto: nx_xp_desc_next /
-nx_xp_data_next (offset 128/132), rinomina con sostituzione in una sola
-transazione, controlli del pool interno in `Space::load`.
+
+Dalla revisione precedente: nx_xp_desc_next / nx_xp_data_next (offset
+128/132), rinomina con sostituzione in una sola transazione, controlli del
+pool interno in `Space::load`.
+
+Dal ramo `todo` (un commit per punto, vedi i messaggi dei commit):
+
+- **C2, copy-on-write dello spaceman** (`space.rs`, `write.rs::run_txn`):
+  cambia il percorso di scrittura di OGNI transazione. Bitmap delle zone e
+  CIB toccati vanno in blocchi nuovi del pool interno, i vecchi si liberano
+  nella nuova versione della bitmap del pool, e la bitmap del pool cambia
+  slot dell'anello a ogni transazione (prima solo quando si attivava una
+  zona). Il resoconto di ogni transazione dice "spaceman copy-on-write" o
+  "sul posto". Con `APFSREAD_SPACEMAN_INPLACE=1` si torna al vecchio modo.
+- **Xattr `com.apfsread.meta`** (`write.rs::set_xattr`, `winfsp.rs`): nuovo
+  tipo di record scritto (xattr incorporato, tipo 4) su file e cartelle,
+  soprattutto nel Cestino.
+- **M4, case folding completo**: cambia l'hash delle chiavi DREC solo per i
+  nomi con ß, ẞ, ς, ſ, µ, iota sottoscritto, legature ﬀ..ﬆ, Cherokee e pochi
+  altri (ASCII e lettere accentate comuni invariati).
+- **Mount (M5/M6/M8/A1)**: nessun cambiamento al formato, ma cambiano quali
+  transazioni fa il mount (ricerca del percorso per inode, rifiuti
+  anticipati, accodamento ai file oltre 256 MB).
+- **DIR_STATS**: solo rifiuti in più; se la radice del volume avesse il flag
+  0x2, ogni scrittura sarebbe rifiutata (controllare con `inspect`).
 
 ## Rimandati
 
-- **C2 completo**: copy-on-write di CIB e bitmap delle zone. Oggi CIB e
-  bitmap si scrivono sul posto (fase A prima del superblock, fase B dopo).
-  Se la scrittura si interrompe dopo l'attivazione di una zona ma prima del
-  superblock, il CIB può puntare a una bitmap che nel pool risulta libera.
-  Ora `Space::load` se ne accorge e rifiuta la scrittura (fail-closed), ma
-  non ripara: serve un vero COW (nuovi blocchi per CIB/bitmap, indirizzi
-  aggiornati nello spaceman del nuovo checkpoint, vecchi liberati in fase B).
 - **A1 (resto)**: gli errori di scrittura in Cleanup/Close sono ancora solo
-  scritti nel log (WinFsp non permette di restituirli). Lo spazio libero
-  ora è controllato in Write/SetFileSize; mancano le altre validazioni di
-  `write_file` anticipate in Write/Flush (percorso ancora valido, file
-  ancora non clonato/non bloccato al momento della scrittura).
-- **M4**: l'hash dei nomi usa `to_lowercase` invece del case folding Unicode
-  completo di APFS: per alcuni caratteri (es. ß, lettere greche con forme
-  finali) l'hash può differire da quello di macOS.
-- **M5**: gli handle scrivono per percorso e non per inode: una rinomina da
-  un altro handle tra apertura e scrittura può far scrivere sul file
-  sbagliato (o fallire).
-- **M6**: corsa nella cache degli inode (`inodes`/`listings`) tra
-  `invalidate` e letture concorrenti.
-- **M8**: i file aperti in scrittura sono caricati interi in RAM
-  (`load_buf`) se non scritti a pezzi.
-- **Attributi del Cestino**: salvare attributi Windows e security descriptor
-  dentro APFS come xattr (es. `com.apfsread.meta`) invece che in
-  `C:\ProgramData\apfsread\meta-<UUID>.bin`, con ripiego in lettura sul file
-  attuale.
-- **Parent con MAINTAIN_DIR_STATS (0x2)**: creare/cancellare in cartelle con
-  statistiche di cartella non aggiorna l'xfield DIR_STATS. Valutare se
-  rifiutare la scrittura in quelle cartelle.
-- Tetto in `gpt.rs` (citato dalla revisione a ~116): il file attuale ha 50
-  righe e nessuna allocazione da intestazione; da ricontrollare.
+  scritti nel log (WinFsp non permette di restituirli). Ora però i controlli
+  di `write_file` (file presente e raggiungibile, non bloccato, non clonato,
+  niente hard link, attributi su stream o statistiche di cartella) si fanno
+  alla prima Write/SetFileSize/Overwrite, che fallisce subito; Flush
+  restituisce già l'errore della scrittura.
+- **Statistiche di cartella (MAINTAIN_DIR_STATS 0x2 / xfield DIR_STATS_KEY)**:
+  oggi le modifiche dentro (o di) una cartella con le statistiche, o con un
+  antenato che le ha, sono rifiutate. Supportarle vorrebbe dire aggiornare il
+  record DIR_STATS (figli e byte dell'intero sottoalbero, catena chained_key
+  verso le cartelle superiori, gen_count): da fare solo con un disco di prova
+  che le abbia, per verificare il formato con fsck_apfs.
+- **M8 (resto)**: un file esistente oltre 256 MB si può solo sovrascrivere
+  per intero o allungare dalla fine (dimensione multipla del blocco); una
+  modifica in mezzo fallisce con STATUS_FILE_TOO_LARGE. Servirebbe la
+  riscrittura dei soli extent toccati.
+- **Spaceman**: le liberazioni (blocchi delle zone e del pool) vanno subito
+  nelle bitmap invece che nelle free queue come fa macOS; i checkpoint più
+  vecchi di quello corrente non restano utilizzabili.
+- README: la frase "The Windows Recycle Bin metadata is stored on the PC"
+  va aggiornata dopo la prova dell'xattr `com.apfsread.meta`.
