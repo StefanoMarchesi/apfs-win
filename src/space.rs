@@ -307,6 +307,8 @@ impl Space {
     fn pool_plan(p: &Pool) -> (u16, u16, u16, Vec<u16>) {
         let mut next = p.next0.clone();
         next[p.tail0 as usize] = p.slot0;
+        // Lo slot corrente diventa la nuova coda della lista libera.
+        next[p.slot0 as usize] = 0xFFFF;
         let tail = p.slot0;
         let new = p.head0;
         let head = next[new as usize];
@@ -565,13 +567,20 @@ impl Space {
         let moving: Vec<usize> = touched.iter().copied().filter(|&k| !pool.new_blocks.contains(&self.chunks[k].bitmap_addr)).collect();
         let all_in_pool = moving.iter().all(|&k| pool.contains(self.chunks[k].bitmap_addr))
             && cis.iter().all(|&ci| pool.contains(self.cib_addrs[ci]));
-        if !all_in_pool {
-            eprintln!("spaceman: bitmap o CIB fuori dal pool interno: scrittura sul posto");
-            return Ok(());
-        }
         let need = moving.len() + cis.len();
-        if pool.free_count() < need + 8 {
-            eprintln!("spaceman: pool interno quasi pieno ({} liberi, servono {need}): scrittura sul posto", pool.free_count());
+        let fallback = if !all_in_pool {
+            Some("bitmap o CIB fuori dal pool interno".to_string())
+        } else if pool.free_count() < need + 8 {
+            Some(format!("pool interno quasi pieno ({} liberi, servono {need})", pool.free_count()))
+        } else {
+            None
+        };
+        if let Some(why) = fallback {
+            // Sul posto con una zona attivata ora si ricreerebbe il problema C2.
+            if !self.activated.is_empty() {
+                bail!("spaceman: {why}: impossibile il copy-on-write con una zona appena attivata: scrittura rifiutata");
+            }
+            eprintln!("spaceman: {why}: scrittura sul posto");
             return Ok(());
         }
         for k in moving {
@@ -1182,6 +1191,19 @@ mod tests {
         sp.alloc(&img.dev).unwrap();
         sp.prepare_commit(true).unwrap();
         assert!(!sp.is_cow());
+        // ... ma con una zona appena attivata il ripiego è rifiutato.
+        let mut sp = Space::load(&img.dev, &small).unwrap();
+        for _ in 0..(36 + 28 + 3 + 1) {
+            sp.alloc(&img.dev).unwrap();
+        }
+        assert!(!sp.activated_this_txn().is_empty());
+        assert!(sp.prepare_commit(true).is_err());
+
+        // La lista libera degli slot finisce sempre con 0xFFFF.
+        let sp = Space::load(&img.dev, &sm).unwrap();
+        let (_, head, tail, next) = Space::pool_plan(sp.pool.as_ref().unwrap());
+        assert_eq!(next[tail as usize], 0xFFFF);
+        assert_ne!(head, 0xFFFF);
 
         // Senza prepare_commit, commit_blocks rifiuta.
         let sp = Space::load(&img.dev, &sm).unwrap();
