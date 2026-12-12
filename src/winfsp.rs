@@ -324,6 +324,129 @@ impl std::ops::Deref for VolRef<'_> {
     }
 }
 
+/// Cache svuotata a ogni scrittura. Il contatore di generazione sta sotto lo
+/// stesso lock della mappa: un valore letto dal disco prima di
+/// un'invalidazione (generazione diversa) non viene più inserito dopo.
+struct GenCache<V> {
+    inner: Mutex<(u64, HashMap<u64, V>)>,
+    max: usize,
+}
+
+impl<V: Clone> GenCache<V> {
+    fn new(max: usize) -> Self {
+        GenCache { inner: Mutex::new((0, HashMap::new())), max }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, HashMap<u64, V>)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Generazione da leggere PRIMA di leggere il valore dal disco.
+    fn gen(&self) -> u64 {
+        self.lock().0
+    }
+    fn get(&self, k: u64) -> Option<V> {
+        self.lock().1.get(&k).cloned()
+    }
+    /// Inserisce solo se nessuna invalidazione è avvenuta dopo `gen0`.
+    fn insert(&self, gen0: u64, k: u64, v: V) -> bool {
+        let mut g = self.lock();
+        if g.0 != gen0 {
+            return false;
+        }
+        if g.1.len() > self.max {
+            g.1.clear();
+        }
+        g.1.insert(k, v);
+        true
+    }
+    fn invalidate(&self) {
+        let mut g = self.lock();
+        g.0 += 1;
+        g.1.clear();
+    }
+}
+
+/// Quale handle tiene in memoria il buffer di scrittura di ciascun inode:
+/// al massimo uno per inode, così due handle non si sovrascrivono a vicenda
+/// in silenzio (il secondo riceve STATUS_SHARING_VIOLATION).
+#[derive(Default)]
+struct BufOwners(Mutex<HashMap<u64, usize>>);
+
+impl BufOwners {
+    fn claim(&self, id: u64, who: usize) -> bool {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match m.get(&id) {
+            Some(&o) if o != who => false,
+            _ => {
+                m.insert(id, who);
+                true
+            }
+        }
+    }
+    fn held_by_other(&self, id: u64, who: usize) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|&o| o != who)
+    }
+    fn release(&self, id: u64, who: usize) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(&id) == Some(&who) {
+            m.remove(&id);
+        }
+    }
+}
+
+/// Oltre questa dimensione un file esistente non si carica in memoria per
+/// modificarlo: si può solo accodare dalla fine o sovrascrivere per intero.
+const MAX_LOAD: u64 = 256 << 20;
+const TOO_BIG: &str = "file troppo grande per essere modificato";
+
+#[derive(Debug, PartialEq)]
+enum Load {
+    /// Tutto il contenuto in memoria (base 0).
+    All,
+    /// Niente in memoria: si accoda dal byte `size` (base = size).
+    Append,
+}
+
+/// Come preparare il buffer di un file esistente di `size` byte alla prima
+/// modifica, che parte dall'offset `want`.
+fn load_plan(size: u64, want: u64, bs: u64) -> std::result::Result<Load, String> {
+    if size <= MAX_LOAD {
+        Ok(Load::All)
+    } else if want >= size && size % bs == 0 {
+        Ok(Load::Append)
+    } else {
+        Err(format!(
+            "{TOO_BIG}: {size} byte (oltre {MAX_LOAD} si può solo accodare dalla fine, con dimensione multipla di {bs}, o sovrascrivere per intero)"
+        ))
+    }
+}
+
+/// Percorso Windows di un inode risalendo i genitori. `parent_of` dà il
+/// genitore, `name_in(dir, id)` il nome (già valido per Windows) di `id` in `dir`.
+fn path_by_id(
+    id: u64,
+    parent_of: &dyn Fn(u64) -> Option<u64>,
+    name_in: &dyn Fn(u64, u64) -> Option<String>,
+) -> Option<String> {
+    let mut comps = Vec::new();
+    let mut cur = id;
+    for _ in 0..4096 {
+        if cur == ROOT_DIR_ID {
+            comps.reverse();
+            return Some(format!("\\{}", comps.join("\\")));
+        }
+        let parent = parent_of(cur)?;
+        if parent == cur {
+            return None;
+        }
+        comps.push(name_in(parent, cur)?);
+        cur = parent;
+    }
+    None
+}
+
+const STATUS_SHARING_VIOLATION: i32 = 0xC000_0043u32 as i32;
+const STATUS_FILE_TOO_LARGE: i32 = 0xC000_0904u32 as i32;
+
 struct Fs {
     live: std::sync::RwLock<Option<Live>>,
     rw: Option<RwCfg>,
@@ -333,8 +456,11 @@ struct Fs {
     label: Vec<u16>,
     total_size: u64,
     block_size: u64,
-    listings: Mutex<HashMap<u64, Arc<Listing>>>,
-    inodes: Mutex<HashMap<u64, Inode>>,
+    listings: GenCache<Arc<Listing>>,
+    inodes: GenCache<Inode>,
+    /// Numero di scritture completate: invalida il read-ahead degli handle.
+    writes: std::sync::atomic::AtomicU64,
+    buffers: BufOwners,
     /// Attributi Windows e permessi per inode, tenuti in memoria finché il
     /// volume è montato (il Cestino li pretende coerenti).
     meta: Mutex<HashMap<u64, Meta>>,
@@ -381,25 +507,116 @@ fn new_handle(ino: Inode, name: String, size: u64, path: String) -> Handle {
 }
 
 impl Handle {
+    /// Indirizzo dell'handle: identifica il proprietario del buffer.
+    fn who(&self) -> usize {
+        self as *const Handle as usize
+    }
+
+    /// Inode com'è ora sul disco (dopo eventuali scritture di altri handle).
+    fn fresh(&self) -> Result<Inode> {
+        fs().inode(self.ino.id)
+    }
+
     fn cur_size(&self) -> u64 {
         let w = self.wbuf.lock().unwrap_or_else(|e| e.into_inner());
         match w.data.as_ref() {
             Some(d) => (w.base + d.len() as u64).max(w.eof),
-            None => self.size,
+            None => self.fresh().map(|i| fs().size_of(&i)).unwrap_or(self.size),
         }
     }
 
-    /// Carica in memoria il contenuto attuale (una volta sola).
-    fn load_buf(&self, w: &mut WBuf) -> Result<()> {
-        if w.data.is_none() {
-            let mut d = vec![0u8; self.size as usize];
-            if self.size > 0 {
-                let vol = fs().vol();
-                let n = vol.read_file(&self.ino, 0, &mut d)?;
-                d.truncate(n);
+    /// Percorso APFS attuale del file di questo handle, ritrovato dall'inode
+    /// se un altro handle l'ha rinominato o spostato. Errore se non esiste più.
+    fn apfs_path_now(&self) -> Result<String> {
+        let f = fs();
+        let mut p = self.path.lock().unwrap_or_else(|e| e.into_inner());
+        if f.resolve(&p).ok() != Some(self.ino.id) {
+            let Some(np) = f.path_of(self.ino.id) else {
+                bail!("{}: il file non esiste più (cancellato o non raggiungibile): scrittura annullata", self.name);
+            };
+            eprintln!("{}: il file ora si trova in {np}", *p);
+            *p = np;
+        }
+        f.apfs_path(&p).map_err(|_| Error::msg("percorso non più valido"))
+    }
+
+    /// Prende il buffer di scrittura di questo inode (uno solo per inode).
+    fn claim(&self) -> std::result::Result<(), i32> {
+        if fs().buffers.claim(self.ino.id, self.who()) {
+            Ok(())
+        } else {
+            eprintln!("{}: già in modifica da un altro handle: scrittura rifiutata", self.name);
+            Err(STATUS_SHARING_VIOLATION)
+        }
+    }
+
+    /// Libera il buffer (dopo una scrittura completa o alla chiusura).
+    fn release(&self, w: &mut WBuf) {
+        *w = WBuf::default();
+        fs().buffers.release(self.ino.id, self.who());
+    }
+
+    /// Controlli di `write_file` anticipati alla prima modifica (A1): il
+    /// file esiste ancora, è raggiungibile e si può scrivere.
+    fn validate_write(&self) -> std::result::Result<(), i32> {
+        let r = (|| -> Result<()> {
+            let ino = self.fresh()?;
+            self.apfs_path_now()?;
+            let f = fs();
+            if let Some(r) = Fs::quick_block(&ino) {
+                bail!("{}: {r}", self.name);
             }
-            w.data = Some(d);
-            w.base = 0;
+            let vol = f.vol();
+            crate::write::check_file_writable(&vol, &ino, ino.parent, &self.name)
+        })();
+        r.map_err(|e| {
+            eprintln!("scrittura rifiutata: {e}");
+            STATUS_ACCESS_DENIED
+        })
+    }
+
+    /// Prepara il buffer prima di una modifica che parte da `want`: prende
+    /// il buffer, convalida (solo alla prima modifica) e carica il contenuto
+    /// attuale se serve. Restituisce lo stato NTSTATUS in caso di errore.
+    fn prepare(&self, w: &mut WBuf, want: u64) -> std::result::Result<(), i32> {
+        self.claim()?;
+        if !w.dirty {
+            self.validate_write()?;
+        }
+        self.load_buf(w, want).map_err(|e| {
+            if e.0.starts_with(TOO_BIG) {
+                eprintln!("{e}");
+                STATUS_FILE_TOO_LARGE
+            } else {
+                io_err(e)
+            }
+        })
+    }
+
+    /// Carica in memoria il contenuto attuale (una volta sola), letto
+    /// dall'inode com'è ora. I file oltre MAX_LOAD non si caricano.
+    fn load_buf(&self, w: &mut WBuf, want: u64) -> Result<()> {
+        if w.data.is_some() {
+            return Ok(());
+        }
+        let f = fs();
+        let ino = self.fresh()?;
+        let size = f.size_of(&ino);
+        match load_plan(size, want, f.block_size).map_err(Error::msg)? {
+            Load::All => {
+                let mut d = vec![0u8; size as usize];
+                if size > 0 {
+                    let vol = f.vol();
+                    let n = vol.read_file(&ino, 0, &mut d)?;
+                    d.truncate(n);
+                }
+                w.data = Some(d);
+                w.base = 0;
+            }
+            Load::Append => {
+                w.data = Some(Vec::new());
+                w.base = size;
+            }
         }
         Ok(())
     }
@@ -414,15 +631,15 @@ impl Handle {
         if upto == 0 && !(last && w.base == 0) {
             return Ok(());
         }
-        let path = self.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ap = f.apfs_path(&path).map_err(|_| Error::msg("percorso non più valido"))?;
+        let ap = self.apfs_path_now()?;
+        let id = Some(self.ino.id);
         let base = w.base;
         let d = w.data.as_mut().unwrap();
         let chunk = &d[..upto as usize];
         if base == 0 {
-            f.with_write(|c, vi| crate::write::write_file(c, vi, &ap, chunk))?;
+            f.with_write(|c, vi| crate::write::write_file_expect(c, vi, &ap, chunk, id))?;
         } else {
-            f.with_write(|c, vi| crate::write::append_file(c, vi, &ap, base, chunk))?;
+            f.with_write(|c, vi| crate::write::append_file_expect(c, vi, &ap, base, chunk, id))?;
         }
         d.drain(..upto as usize);
         w.base += upto;
@@ -455,10 +672,10 @@ impl Handle {
         if w.base == 0 {
             // file ancora interamente in memoria: lo riscrive tutto
             let f = fs();
-            let path = self.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let ap = f.apfs_path(&path).map_err(|_| Error::msg("percorso non più valido"))?;
+            let ap = self.apfs_path_now()?;
+            let id = Some(self.ino.id);
             let data = w.data.as_deref().unwrap_or(&[]);
-            f.with_write(|c, vi| crate::write::write_file(c, vi, &ap, data))?;
+            f.with_write(|c, vi| crate::write::write_file_expect(c, vi, &ap, data, id))?;
             w.dirty = false;
             return Ok(());
         }
@@ -481,6 +698,9 @@ struct ReadAhead {
     /// Offset atteso della prossima lettura se l'accesso è sequenziale.
     next: u64,
     window: usize,
+    /// `Fs::writes` quando `data` è stato letto: dopo una scrittura i dati
+    /// in memoria potrebbero essere vecchi e si scartano.
+    gen: u64,
 }
 
 static FS: OnceLock<Fs> = OnceLock::new();
@@ -603,8 +823,9 @@ impl Fs {
     }
 
     fn invalidate(&self) {
-        self.listings.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.inodes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.listings.invalidate();
+        self.inodes.invalidate();
+        self.writes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Esegue una modifica su disco con il container aperto in scrittura, poi
@@ -620,8 +841,10 @@ impl Fs {
         if let Ok(l) = reopened {
             *g = Some(l);
         }
-        drop(g);
+        // Invalida ancora col lock esclusivo: nessuno può leggere dal volume
+        // nuovo e trovare nelle cache valori di quello vecchio.
         self.invalidate();
+        drop(g);
         match (r, self.live.read().unwrap_or_else(|e| e.into_inner()).is_some()) {
             (r, true) => r,
             (Ok(_), false) => Err(Error::msg("scrittura riuscita ma riapertura del volume non riuscita")),
@@ -703,22 +926,29 @@ impl Fs {
     }
 
     fn inode(&self, id: u64) -> Result<Inode> {
-        if let Some(i) = self.inodes.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            return Ok(i.clone());
+        if let Some(i) = self.inodes.get(id) {
+            return Ok(i);
         }
+        let gen0 = self.inodes.gen();
         let i = self.vol().inode(id)?;
-        let mut c = self.inodes.lock().unwrap_or_else(|e| e.into_inner());
-        if c.len() > 200_000 {
-            c.clear();
-        }
-        c.insert(id, i.clone());
+        self.inodes.insert(gen0, id, i.clone());
         Ok(i)
     }
 
+    /// Percorso Windows attuale di un inode (dopo rinomine fatte da altri handle).
+    fn path_of(&self, id: u64) -> Option<String> {
+        path_by_id(
+            id,
+            &|i| self.inode(i).ok().map(|n| n.parent),
+            &|dir, i| self.listing(dir).ok()?.entries.iter().find(|e| e.1 == i).map(|e| e.0.clone()),
+        )
+    }
+
     fn listing(&self, dir: u64) -> Result<Arc<Listing>> {
-        if let Some(l) = self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&dir) {
-            return Ok(l.clone());
+        if let Some(l) = self.listings.get(dir) {
+            return Ok(l);
         }
+        let gen0 = self.listings.gen();
         let vol = self.vol();
         let mut all: Vec<(String, u64, String)> =
             vol.readdir(dir)?.into_iter().map(|e| (sanitize(&e.name).0, e.id, e.name.clone())).collect();
@@ -727,11 +957,8 @@ impl Fs {
         let real = all.iter().map(|e| e.2.clone()).collect();
         let entries = all.into_iter().map(|e| (e.0, e.1)).collect();
         let l = Arc::new(Listing { entries, real, index });
-        let mut c = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        if c.len() > 5000 {
-            c.clear();
-        }
-        c.insert(dir, l.clone());
+        drop(vol);
+        self.listings.insert(gen0, dir, l.clone());
         Ok(l)
     }
 
@@ -918,6 +1145,12 @@ unsafe extern "system" fn cb_close(_fs: *mut c_void, ctx: *mut c_void) {
         }
         0
     });
+    // Sempre, anche se la scrittura è fallita: l'handle sparisce.
+    let _ = guard(|| {
+        let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
+        h.release(&mut w);
+        0
+    });
 }
 
 // ----------------------------------------------- callback di scrittura ----
@@ -999,11 +1232,12 @@ unsafe extern "system" fn cb_create(
         }
         let name = last_name(&path);
         *info = f.info(&ino, &name, 0);
-        let h = new_handle(ino, name, 0, path);
-        if !is_dir {
+        let h = Box::new(new_handle(ino, name, 0, path));
+        if !is_dir && h.claim().is_ok() {
+            // File appena creato e vuoto: niente da caricare.
             h.wbuf.lock().unwrap_or_else(|e| e.into_inner()).data = Some(Vec::new());
         }
-        *pctx = Box::into_raw(Box::new(h)) as *mut c_void;
+        *pctx = Box::into_raw(h) as *mut c_void;
         STATUS_SUCCESS
     })
 }
@@ -1023,6 +1257,14 @@ unsafe extern "system" fn cb_overwrite(
         }
         {
             let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(s) = h.claim() {
+                return s;
+            }
+            if !w.dirty {
+                if let Err(s) = h.validate_write() {
+                    return s;
+                }
+            }
             w.data = Some(Vec::new());
             w.base = 0;
             w.eof = 0;
@@ -1050,8 +1292,9 @@ unsafe extern "system" fn cb_write(
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = h.load_buf(&mut w) {
-            return io_err(e);
+        let want = if write_to_end != 0 { u64::MAX } else { offset };
+        if let Err(s) = h.prepare(&mut w, want) {
+            return s;
         }
         let base = w.base;
         let total = (base + w.data.as_ref().unwrap().len() as u64).max(w.eof);
@@ -1153,8 +1396,21 @@ unsafe extern "system" fn cb_set_file_size(
         }
         let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
         if set_alloc == 0 {
-            if let Err(e) = h.load_buf(&mut w) {
-                return io_err(e);
+            if new_size == 0 && w.data.is_none() {
+                // Troncamento a zero: non serve caricare il contenuto.
+                if let Err(s) = h.claim() {
+                    return s;
+                }
+                if !w.dirty {
+                    if let Err(s) = h.validate_write() {
+                        return s;
+                    }
+                }
+                w.data = Some(Vec::new());
+                w.base = 0;
+            }
+            if let Err(s) = h.prepare(&mut w, new_size) {
+                return s;
             }
             if new_size < w.base {
                 return STATUS_INVALID_PARAMETER;
@@ -1171,7 +1427,10 @@ unsafe extern "system" fn cb_set_file_size(
             w.eof = new_size;
             w.dirty = true;
         }
-        let size = w.data.as_ref().map_or(h.size, |d| (w.base + d.len() as u64).max(w.eof));
+        let size = match w.data.as_ref() {
+            Some(d) => (w.base + d.len() as u64).max(w.eof),
+            None => h.fresh().map(|i| fs().size_of(&i)).unwrap_or(h.size),
+        };
         *info = fs().info(&h.ino, &h.name, size);
         STATUS_SUCCESS
     })
@@ -1181,9 +1440,17 @@ unsafe extern "system" fn cb_can_delete(_fs: *mut c_void, ctx: *mut c_void, _nam
     guard(|| {
         let f = fs();
         let h = &*(ctx as *const Handle);
-        if let Some(r) = f.write_block(&h.ino) {
+        let ino = match h.fresh() {
+            Ok(i) => i,
+            Err(e) => return io_err(e),
+        };
+        if let Some(r) = f.write_block(&ino) {
             eprintln!("cancellazione rifiutata: {} ({r})", h.name);
             return STATUS_CANNOT_DELETE;
+        }
+        if f.buffers.held_by_other(h.ino.id, h.who()) {
+            eprintln!("cancellazione rifiutata: {} (in modifica da un altro handle)", h.name);
+            return STATUS_SHARING_VIOLATION;
         }
         if h.ino.is_dir() {
             match f.listing(h.ino.id) {
@@ -1207,12 +1474,21 @@ unsafe extern "system" fn cb_rename(
         let f = fs();
         let h = &*(ctx as *const Handle);
         let (from, to) = (from_wide(name), from_wide(new_name));
-        if Fs::immutable(&h.ino) {
-            eprintln!("rinomina rifiutata: {} (bloccato dal Mac)", h.name);
-            return STATUS_ACCESS_DENIED;
+        match h.fresh() {
+            Ok(i) if Fs::immutable(&i) => {
+                eprintln!("rinomina rifiutata: {} (bloccato dal Mac)", h.name);
+                return STATUS_ACCESS_DENIED;
+            }
+            Ok(_) => {}
+            Err(e) => return io_err(e),
         }
         if let Err(e) = h.flush(true) {
             return write_err(e);
+        }
+        // `from` deve essere proprio il file di questo handle (M5).
+        if f.resolve(&from).ok() != Some(h.ino.id) {
+            eprintln!("rinomina rifiutata: {from} non è più il file di questo handle");
+            return STATUS_ACCESS_DENIED;
         }
         let afrom = match f.apfs_path(&from) {
             Ok(p) => p,
@@ -1236,6 +1512,10 @@ unsafe extern "system" fn cb_rename(
                         eprintln!("sostituzione rifiutata: {to} ({r})");
                         return STATUS_ACCESS_DENIED;
                     }
+                    if f.buffers.held_by_other(tid, h.who()) {
+                        eprintln!("sostituzione rifiutata: {to} (in modifica da un altro handle)");
+                        return STATUS_SHARING_VIOLATION;
+                    }
                 }
                 _ => return STATUS_ACCESS_DENIED,
             }
@@ -1258,16 +1538,33 @@ unsafe extern "system" fn cb_cleanup(_fs: *mut c_void, ctx: *mut c_void, _name: 
         let f = fs();
         let h = &*(ctx as *const Handle);
         if flags & 1 != 0 {
-            // FspCleanupDelete
-            h.wbuf.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
-            let path = h.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Ok(ap) = f.apfs_path(&path) {
-                if let Err(e) = f.with_write(|c, vi| crate::write::delete(c, vi, &ap)) {
-                    eprintln!("errore di cancellazione: {e}");
-                }
+            // FspCleanupDelete: si cancella l'inode di questo handle, ovunque
+            // sia ora (mai un altro elemento arrivato al vecchio percorso).
+            {
+                let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
+                h.release(&mut w);
             }
-        } else if let Err(e) = h.flush(true) {
-            eprintln!("errore di scrittura di {}: {e}", h.name);
+            match h.apfs_path_now() {
+                Ok(ap) => {
+                    let id = Some(h.ino.id);
+                    if let Err(e) = f.with_write(|c, vi| crate::write::delete_expect(c, vi, &ap, id)) {
+                        eprintln!("errore di cancellazione: {e}");
+                    }
+                }
+                Err(e) => eprintln!("cancellazione non eseguita: {e}"),
+            }
+        } else {
+            match h.flush(true) {
+                Ok(()) => {
+                    // Tutto su disco: il buffer non serve più e un altro
+                    // handle può modificare il file.
+                    let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
+                    if !w.dirty {
+                        h.release(&mut w);
+                    }
+                }
+                Err(e) => eprintln!("errore di scrittura di {}: {e}", h.name),
+            }
         }
         0
     });
@@ -1299,39 +1596,67 @@ unsafe extern "system" fn cb_set_security(_fs: *mut c_void, ctx: *mut c_void, in
 }
 
 /// Legge per Windows passando dal read-ahead dell'handle.
-fn read_ahead(h: &Handle, offset: u64, b: &mut [u8]) -> Result<usize> {
-    let vol_g = fs().vol();
+/// Restituisce None a fine file. L'inode è riletto a ogni chiamata (dalla
+/// cache), così dopo una scrittura di un altro handle non si leggono extent
+/// vecchi.
+fn read_ahead(h: &Handle, offset: u64, b: &mut [u8]) -> Result<Option<usize>> {
+    let f = fs();
+    let mut tries = 0;
+    let (vol_g, ino, gen) = loop {
+        let g0 = f.writes.load(Ordering::SeqCst);
+        let ino = f.inode(h.ino.id)?;
+        let vol_g = f.vol();
+        // Col lock del volume in lettura nessuna scrittura è in corso: se il
+        // contatore non è cambiato, l'inode corrisponde a questo volume.
+        if f.writes.load(Ordering::SeqCst) == g0 {
+            break (vol_g, ino, g0);
+        }
+        drop(vol_g);
+        tries += 1;
+        if tries > 5 {
+            bail!("lettura di {}: il file cambia di continuo", h.name);
+        }
+    };
     let vol: &Volume = &vol_g;
-    let end = (offset + b.len() as u64).min(h.size);
+    let size = if ino.is_dir() { 0 } else { vol.file_size(&ino).unwrap_or(ino.size) };
+    if offset >= size {
+        return Ok(None);
+    }
+    let end = (offset + b.len() as u64).min(size);
     let want = (end - offset) as usize;
     let mut ra = h.ra.lock().unwrap_or_else(|e| e.into_inner());
+    if ra.gen != gen {
+        ra.data.clear();
+        ra.start = 0;
+        ra.gen = gen;
+    }
     // Già in memoria.
     if offset >= ra.start && end <= ra.start + ra.data.len() as u64 {
         let s = (offset - ra.start) as usize;
         b[..want].copy_from_slice(&ra.data[s..s + want]);
         ra.next = end;
-        return Ok(want);
+        return Ok(Some(want));
     }
     let sequential = offset == ra.next;
     ra.window = if sequential { (ra.window * 2).clamp(RA_MIN, RA_MAX) } else { 0 };
     // Accesso casuale, file compresso (già in memoria) o richiesta grande:
     // lettura diretta nel buffer di Windows.
-    if ra.window <= want || h.ino.is_compressed() {
-        let n = vol.read_file(&h.ino, offset, b)?;
+    if ra.window <= want || ino.is_compressed() {
+        let n = vol.read_file(&ino, offset, &mut b[..want])?;
         ra.next = offset + n as u64;
-        return Ok(n);
+        return Ok(Some(n));
     }
-    let chunk = (ra.window as u64).min(h.size - offset) as usize;
+    let chunk = (ra.window as u64).min(size - offset) as usize;
     let mut data = std::mem::take(&mut ra.data);
     data.resize(chunk, 0);
-    let n = vol.read_file(&h.ino, offset, &mut data)?;
+    let n = vol.read_file(&ino, offset, &mut data)?;
     data.truncate(n);
     let copied = n.min(want);
     b[..copied].copy_from_slice(&data[..copied]);
     ra.start = offset;
     ra.data = data;
     ra.next = offset + copied as u64;
-    Ok(copied)
+    Ok(Some(copied))
 }
 
 unsafe extern "system" fn cb_read(
@@ -1386,14 +1711,12 @@ unsafe extern "system" fn cb_read(
                 return STATUS_SUCCESS;
             }
         }
-        if offset >= h.size {
-            return STATUS_END_OF_FILE;
-        }
         match read_ahead(h, offset, b) {
-            Ok(n) => {
+            Ok(Some(n)) => {
                 *pbytes = n as u32;
                 STATUS_SUCCESS
             }
+            Ok(None) => STATUS_END_OF_FILE,
             Err(e) => io_err(e),
         }
     })
@@ -1576,8 +1899,10 @@ pub fn mount(c: Container, vol_idx: usize, letter: Option<char>, debug: bool, rw
         sd,
         total_size,
         block_size,
-        listings: Mutex::new(HashMap::new()),
-        inodes: Mutex::new(HashMap::new()),
+        listings: GenCache::new(5000),
+        inodes: GenCache::new(200_000),
+        writes: std::sync::atomic::AtomicU64::new(0),
+        buffers: BufOwners::default(),
         meta: Mutex::new(meta_path.as_deref().map(load_meta).unwrap_or_default()),
         meta_path,
     };
@@ -1681,4 +2006,124 @@ pub fn unmount(letter: char) -> Result<()> {
     }
     println!("Richiesta di smontaggio inviata per {}:.", letter.to_ascii_uppercase());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_con_generazione() {
+        let c: GenCache<u32> = GenCache::new(10);
+        let g = c.gen();
+        assert!(c.insert(g, 1, 10));
+        assert_eq!(c.get(1), Some(10));
+        // Lettura iniziata prima di un'invalidazione: non va inserita dopo.
+        let g_vecchia = c.gen();
+        c.invalidate();
+        assert_eq!(c.get(1), None);
+        assert!(!c.insert(g_vecchia, 1, 99));
+        assert_eq!(c.get(1), None);
+        let g = c.gen();
+        assert!(c.insert(g, 1, 11));
+        assert_eq!(c.get(1), Some(11));
+        // Oltre il massimo la cache si svuota invece di crescere.
+        for k in 0..30 {
+            c.insert(g, k, 0);
+        }
+        assert!(c.lock().1.len() <= 11);
+    }
+
+    #[test]
+    fn cache_concorrente_mai_valori_vecchi() {
+        // Un "disco" con una versione: chi legge prende la generazione,
+        // legge la versione, poi inserisce. Chi scrive aumenta la versione e
+        // invalida. Dopo ogni invalidazione la cache non deve mai contenere
+        // una versione più vecchia di quella corrente.
+        use std::sync::atomic::AtomicU64;
+        let c = Arc::new(GenCache::<u64>::new(100));
+        let ver = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut th = Vec::new();
+        for _ in 0..4 {
+            let (c, ver, stop) = (c.clone(), ver.clone(), stop.clone());
+            th.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if c.get(7).is_none() {
+                        let g = c.gen();
+                        let v = ver.load(Ordering::SeqCst);
+                        std::thread::yield_now();
+                        c.insert(g, 7, v);
+                    }
+                }
+            }));
+        }
+        for _ in 0..2000 {
+            ver.fetch_add(1, Ordering::SeqCst);
+            c.invalidate();
+            let now = ver.load(Ordering::SeqCst);
+            if let Some(v) = c.get(7) {
+                assert_eq!(v, now, "valore vecchio in cache dopo l'invalidazione");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in th {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn un_solo_buffer_per_inode() {
+        let o = BufOwners::default();
+        assert!(o.claim(5, 1));
+        assert!(o.claim(5, 1), "stesso handle: di nuovo ok");
+        assert!(!o.claim(5, 2), "secondo handle: rifiutato");
+        assert!(o.held_by_other(5, 2));
+        assert!(!o.held_by_other(5, 1));
+        assert!(o.claim(6, 2), "altro inode: ok");
+        o.release(5, 2); // non è il proprietario: niente
+        assert!(!o.claim(5, 2));
+        o.release(5, 1);
+        assert!(o.claim(5, 2));
+    }
+
+    #[test]
+    fn piano_di_caricamento() {
+        let bs = 4096;
+        assert_eq!(load_plan(0, 0, bs), Ok(Load::All));
+        assert_eq!(load_plan(MAX_LOAD, 0, bs), Ok(Load::All));
+        let big = MAX_LOAD + 10 * bs;
+        // accodare dalla fine (o oltre) a un file grande allineato: niente RAM
+        assert_eq!(load_plan(big, big, bs), Ok(Load::Append));
+        assert_eq!(load_plan(big, u64::MAX, bs), Ok(Load::Append));
+        // scrivere in mezzo, o file non allineato: rifiutato con errore chiaro
+        assert!(load_plan(big, 0, bs).unwrap_err().starts_with(TOO_BIG));
+        assert!(load_plan(big, big - 1, bs).is_err());
+        assert!(load_plan(big + 1, big + 1, bs).is_err());
+    }
+
+    #[test]
+    fn percorso_dall_inode() {
+        // radice 2 -> "Docs" 20 -> "a.txt" 30 ; 40 orfano ; 50 <-> 51 anello
+        let parent = |i: u64| match i {
+            20 => Some(2),
+            30 => Some(20),
+            40 => None,
+            50 => Some(51),
+            51 => Some(50),
+            _ => None,
+        };
+        let name = |d: u64, i: u64| match (d, i) {
+            (2, 20) => Some("Docs".to_string()),
+            (20, 30) => Some("a.txt".to_string()),
+            (51, 50) | (50, 51) => Some("x".to_string()),
+            _ => None,
+        };
+        assert_eq!(path_by_id(30, &parent, &name).as_deref(), Some("\\Docs\\a.txt"));
+        assert_eq!(path_by_id(2, &parent, &name).as_deref(), Some("\\"));
+        assert_eq!(path_by_id(40, &parent, &name), None);
+        assert_eq!(path_by_id(50, &parent, &name), None);
+        // il genitore non contiene più il file (spostato o cancellato)
+        assert_eq!(path_by_id(30, &parent, &|d, i| if d == 2 { name(d, i) } else { None }), None);
+    }
 }

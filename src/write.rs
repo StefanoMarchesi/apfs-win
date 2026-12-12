@@ -1160,11 +1160,28 @@ fn delete_ops(t: &mut Txn, vsb: &mut [u8], d: &DelPlan, ops: &mut Vec<Op>) -> Re
 
 /// Cancella un file o una cartella vuota.
 pub fn delete(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
+    delete_expect(c, vol_idx, path, None)
+}
+
+/// Controlla che la voce trovata sia proprio l'inode atteso (handle aperti
+/// da Windows: il percorso può essere cambiato da una rinomina).
+fn check_expected(entry_id: u64, expect: Option<u64>, path: &str) -> Result<()> {
+    match expect {
+        Some(want) if want != entry_id => {
+            bail!("{path}: ora è un altro elemento (inode {entry_id}, atteso {want}): scrittura annullata")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Come `delete`; con `expect` cancella solo se la voce è quell'inode.
+pub fn delete_expect(c: &Container, vol_idx: usize, path: &str, expect: Option<u64>) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let (parents, name) = split_path(path)?;
     let parent = vol.lookup(&parents.join("/"))?;
     check_not_immutable(&vol.inode(parent)?, "cartella genitore")?;
     let entry = vol.lookup_in(parent, name)?.ok_or_else(|| Error::msg(format!("non trovato: {path}")))?;
+    check_expected(entry.id, expect, path)?;
     let plan = plan_delete(&vol, parent, &entry, path)?;
     let mut parent_val = parent_inode_val(&vol, parent)?;
     run_txn(c, &vol, &mut |t, vsb| {
@@ -1281,19 +1298,46 @@ fn gather_inode_only(vol: &Volume, id: u64) -> Result<Vec<u8>> {
 
 /// Sostituisce il contenuto di un file esistente (lo crea se manca).
 pub fn write_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Result<()> {
+    write_file_expect(c, vol_idx, path, data, None)
+}
+
+/// Tutti i controlli fatti prima di modificare il contenuto di un file
+/// esistente (usati anche da winfsp.rs per rifiutare subito una Write).
+pub fn check_file_writable(vol: &Volume, ino: &crate::volume::Inode, parent: u64, path: &str) -> Result<()> {
+    if !ino.is_file() || ino.nlink > 1 || ino.is_compressed() {
+        bail!("{path}: non è un file semplice (cartella, link o file compresso): non supportato");
+    }
+    check_not_immutable(ino, path)?;
+    check_vol_dir_stats(vol, parent, path)?;
+    check_stream_exclusive(vol, ino, path)?;
+    let mut xattr_on_stream = false;
+    vol.records(ino.id, 4, &mut |_, v| {
+        if v.len() >= 2 && le16(v, 0) & 0x1 != 0 {
+            xattr_on_stream = true;
+        }
+        Ok(())
+    })?;
+    if xattr_on_stream {
+        bail!("{path}: attributi estesi su stream (es. resource fork): non supportato");
+    }
+    Ok(())
+}
+
+/// Come `write_file`. Con `expect` il file deve esistere ed essere
+/// quell'inode: mai creato di nuovo (handle aperti da Windows).
+pub fn write_file_expect(c: &Container, vol_idx: usize, path: &str, data: &[u8], expect: Option<u64>) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let (parents, name) = split_path(path)?;
     let parent = vol.lookup(&parents.join("/"))?;
     let Some(entry) = vol.lookup_in(parent, name)? else {
+        if expect.is_some() {
+            bail!("{path}: il file non esiste più (spostato o cancellato): scrittura annullata");
+        }
         return create_file(c, vol_idx, path, data);
     };
+    check_expected(entry.id, expect, path)?;
     let ino = vol.inode(entry.id)?;
-    if !ino.is_file() || ino.nlink > 1 || ino.is_compressed() {
-        bail!("{path}: non è un file semplice (cartella, link o file compresso): non supportato");
-    }
-    check_not_immutable(&ino, path)?;
-    check_vol_dir_stats(&vol, parent, path)?;
-    check_stream_exclusive(&vol, &ino, path)?;
+    check_file_writable(&vol, &ino, parent, path)?;
     let recs = gather(&vol, &ino)?;
     let id = entry.id;
     let bs = c.block_size;
@@ -1323,6 +1367,11 @@ pub fn write_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Res
 /// (multiplo della dimensione del blocco): una transazione per ogni pezzo,
 /// così i file enormi non devono stare in memoria.
 pub fn append_file(c: &Container, vol_idx: usize, path: &str, offset: u64, data: &[u8]) -> Result<()> {
+    append_file_expect(c, vol_idx, path, offset, data, None)
+}
+
+/// Come `append_file`; con `expect` la voce deve essere quell'inode.
+pub fn append_file_expect(c: &Container, vol_idx: usize, path: &str, offset: u64, data: &[u8], expect: Option<u64>) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let bs = c.block_size;
     if offset % bs != 0 {
@@ -1331,13 +1380,9 @@ pub fn append_file(c: &Container, vol_idx: usize, path: &str, offset: u64, data:
     let (parents, name) = split_path(path)?;
     let parent = vol.lookup(&parents.join("/"))?;
     let entry = vol.lookup_in(parent, name)?.ok_or_else(|| Error::msg(format!("non trovato: {path}")))?;
+    check_expected(entry.id, expect, path)?;
     let ino = vol.inode(entry.id)?;
-    if !ino.is_file() || ino.nlink > 1 || ino.is_compressed() {
-        bail!("{path}: non è un file semplice: non supportato");
-    }
-    check_not_immutable(&ino, path)?;
-    check_vol_dir_stats(&vol, parent, path)?;
-    check_stream_exclusive(&vol, &ino, path)?;
+    check_file_writable(&vol, &ino, parent, path)?;
     let disk_size = vol.file_size(&ino).unwrap_or(ino.size);
     if disk_size != offset {
         bail!("append: il file su disco è lungo {disk_size}, atteso {offset}");
@@ -1349,16 +1394,6 @@ pub fn append_file(c: &Container, vol_idx: usize, path: &str, offset: u64, data:
         has_dsid = true;
         Ok(())
     })?;
-    let mut xattr_on_stream = false;
-    vol.records(id, 4, &mut |_, v| {
-        if v.len() >= 2 && le16(v, 0) & 0x1 != 0 {
-            xattr_on_stream = true;
-        }
-        Ok(())
-    })?;
-    if xattr_on_stream {
-        bail!("{path}: attributi estesi su stream: non supportato");
-    }
     run_txn(c, &vol, &mut |t, vsb| {
         let now = now_ns();
         let size = offset + data.len() as u64;
