@@ -1,145 +1,151 @@
 # apfs-win
 
-**Leggere (e, con cautela, scrivere) dischi APFS su Windows, anche ARM64.** Scritto in Rust, senza driver del kernel: usa [WinFsp](https://winfsp.dev/) per mostrare il volume come una normale unità di Windows.
+*[Versione italiana](README.it.md)*
 
-> *English in short:* a from-scratch APFS implementation for Windows (incl. ARM64). Read-only mount by default; an experimental, heavily restricted write mode exists for test disks only. Read the disclaimers below before pointing it at anything you care about.
-
----
-
-## ⚠️ Disclaimer, da leggere prima di tutto
-
-**Questo è software sperimentale, non un prodotto.** Non è affiliato né approvato da Apple, né da WinFsp.
-
-- **La modalità lettura è sicura per costruzione:** non scrive mai sul disco. È la modalità predefinita.
-- **La modalità scrittura (`--rw`) è sperimentale.** Può corrompere un volume APFS. È stata verificata solo su una chiavetta di prova, con il controllo `fsck_apfs -n` di Apple, e solo sui casi elencati sotto. **Non usarla su dischi con dati che non puoi perdere.** Fai prima un backup completo.
-- **Nessuna garanzia.** Il software è fornito "così com'è" (licenza MIT): l'autore non risponde di perdite di dati, danni a dischi o computer, o altro.
-- **APFS non è un formato documentato per intero.** Questo progetto segue la documentazione pubblica di Apple e il comportamento osservato; può esserci qualcosa che non conosco. Un disco APFS toccato da un programma non Apple può restare in uno stato che macOS considera da riparare.
-- **Il disco deve restare scollegato "con le buone maniere".** La scrittura è fatta con transazioni copy-on-write e un test di scollegamento a metà copia è passato, ma non è una garanzia per ogni caso.
-- **Non è un backup.** Se un disco ti serve, tienine una copia altrove.
-
-### Protezioni integrate nella scrittura
-
-Anche con `--rw`, il programma rifiuta di scrivere se:
-
-- il container supera **256 GiB** (pensato per dischi di prova, non per dischi veri);
-- l'**UUID del container non è stato abilitato a mano** con `--allow-uuid <UUID>` (nessun disco è abilitato in partenza);
-- il container usa funzioni non supportate (cifratura, snapshot, volumi sigillati, ecc.).
-
-Queste protezioni **non sono un sostituto del backup**: aggirarle significa cambiare il codice a proprio rischio.
+**Read (and, with great care, write) APFS disks on Windows, including ARM64.** Written in Rust, with no kernel driver of its own: it uses [WinFsp](https://winfsp.dev/) to present the volume as a regular Windows drive.
 
 ---
 
-## Cosa fa
+## ⚠️ Disclaimer — read this first
 
-### Lettura (affidabile)
+**This is experimental software, not a product.** It is not affiliated with or endorsed by Apple or by WinFsp.
 
-- Legge container e volumi APFS da un disco fisico (`diskN`) o da un'immagine.
-- Elenca cartelle, legge file, copia verso Windows.
-- Supporta file compressi (zlib/deflate dentro APFS), nomi Unicode, grandi file sparsi.
-- `mount` mostra il volume come unità di Windows (in sola lettura), per aprirlo da Esplora risorse.
+- **Read mode is safe by construction:** it never writes to the disk. It is the default.
+- **Write mode (`--rw`) is experimental.** It can corrupt an APFS volume. It has only been verified on a sacrificial USB stick, with Apple's `fsck_apfs -n`, and only for the cases listed below. **Do not use it on disks holding data you cannot afford to lose.** Make a full backup first.
+- **No warranty.** The software is provided "as is" (MIT license): the author is not liable for data loss, damage to disks or computers, or anything else.
+- **APFS is not fully documented.** This project follows Apple's public documentation and observed behavior; there may be things it does not know. An APFS disk touched by a non-Apple program may be left in a state macOS wants to repair.
+- **Unplugging a disk mid-write is not a guarantee.** Writes are copy-on-write transactions and an abrupt-unplug test during a large copy passed, but that does not cover every case.
+- **This is not a backup tool.** If you need a disk, keep another copy elsewhere.
 
-### Scrittura (sperimentale, solo dischi di prova)
+### Built-in write safeguards
 
-Verificata con `fsck_apfs -n` su una chiavetta da 128 GB:
+Even with `--rw`, the program refuses to write when:
 
-- creare, scrivere, rinominare, spostare e cancellare file e cartelle;
-- copie di file molto grandi da Esplora risorse (scrittura a pezzi, memoria bassa);
-- cartelle con centinaia di file, cancellazioni di massa;
-- Cestino di Windows funzionante, anche dopo un nuovo montaggio;
-- scollegamento brusco del cavo durante una copia: il disco resta coerente.
+- the container is larger than **256 GiB** (meant for test disks, not real ones);
+- the container's **UUID has not been enabled by hand** with `--allow-uuid <UUID>` (no disk is enabled by default);
+- the container or volume uses unsupported features (encryption, snapshots, sealed volumes, unknown incompatible flags, volumes without hashed names);
+- another writer advanced the disk since it was opened (the on-disk transaction ID changed), or another instance holds the per-container transaction lock;
+- the target is a cloned file, a hard-linked file, a symlink, a compressed file, a file with a resource fork, or something flagged immutable on macOS (`uchg`/`schg`/append-only);
+- the internal space-manager state looks inconsistent (for example a bitmap block shared between two zones).
 
-I file che Windows non può toccare senza rischio (flag `uchg`/`schg` del Mac, hard link, link simbolici, file compressi, file con resource fork) vengono mostrati in sola lettura e le modifiche sono **rifiutate**. Permessi, tag Finder e attributi di quarantena restano intatti dopo le modifiche da Windows.
-
-### Cosa non fa (ancora)
-
-- Non scrive su volumi cifrati, con snapshot o sigillati.
-- Non crea né modifica hard link, link simbolici, resource fork, file compressi.
-- Il Cestino di Windows è salvato come metadati **sul PC**, non sul disco (un altro PC può mostrare "Cestino danneggiato" la prima volta).
-- Nessun supporto per `.Trashes` del Mac, per ACL avanzate, per volumi Fusion.
-- Non è stato provato su dischi grandi (centinaia di GB) in scrittura.
+These safeguards **are not a substitute for a backup**: bypassing them means changing the code, at your own risk.
 
 ---
 
-## Requisiti
+## What it does
 
-- Windows 10/11, x64 oppure **ARM64**
-- [WinFsp](https://winfsp.dev/) installato (solo per `mount`)
-- Un terminale **da amministratore** per leggere un disco fisico (`diskN`)
-- [Rust](https://www.rust-lang.org/tools/install) per compilare
+### Reading (reliable)
 
-## Compilare
+- Reads APFS containers and volumes from a physical disk (`diskN`) or from an image.
+- Lists folders, reads files, copies them to Windows.
+- Handles compressed files (zlib/deflate inside APFS), Unicode names and large sparse files.
+- `mount` presents the volume as a Windows drive (read-only by default), usable from File Explorer.
+
+### Writing (experimental, test disks only)
+
+Verified with `fsck_apfs -n` on a 128 GB USB stick:
+
+- create, write, rename, move and delete files and folders;
+- very large copies from File Explorer (streamed in 64 MB chunks, low memory use);
+- folders with hundreds of files, mass deletions;
+- rename-with-replace within and across folders;
+- a working Windows Recycle Bin, also after remounting;
+- abrupt cable removal during a large copy: the disk stayed consistent;
+- permissions, Finder tags and quarantine attributes are preserved when Windows edits a file.
+
+Files Windows cannot safely touch (macOS `uchg`/`schg` flags, hard links, symlinks, compressed files, files with a resource fork) are shown as read-only and writes to them are **refused**.
+
+### What it does not do (yet)
+
+- No writing to encrypted, snapshotted or sealed volumes.
+- No creating or modifying hard links, symlinks, resource forks or compressed files.
+- The Windows Recycle Bin metadata is stored **on the PC**, not on the disk (another PC may show "Recycle Bin is corrupted" the first time).
+- No support for the Mac `.Trashes` folder, advanced ACLs or Fusion volumes.
+- Not tested for writing on large disks (hundreds of GB).
+- See [TODO.md](TODO.md) for known open points (written in Italian).
+
+---
+
+## Requirements
+
+- Windows 10/11, x64 or **ARM64**
+- [WinFsp](https://winfsp.dev/) installed (only needed for `mount`)
+- An **Administrator** terminal to read a physical disk (`diskN`)
+- [Rust](https://www.rust-lang.org/tools/install) to build
+
+## Build
 
 ```powershell
 cargo build --release
 ```
 
-L'eseguibile è `target\release\apfsread.exe`.
+The executable is `target\release\apfsread.exe`.
 
-## Uso
+## Usage
 
 ```text
-apfsread <sorgente> info
-apfsread <sorgente> ls  [percorso]                      [-v N]
-apfsread <sorgente> cat <percorso>                      [-v N]
-apfsread <sorgente> cp  <percorso> <cartella-di-destinazione> [-v N]
-apfsread <sorgente> mount [X:]                          [-v N]
+apfsread <source> info
+apfsread <source> ls  [path]                      [-v N]
+apfsread <source> cat <path>                      [-v N]
+apfsread <source> cp  <path> <destination-folder> [-v N]
+apfsread <source> mount [X:]                      [-v N]
 apfsread unmount X:
 ```
 
-`<sorgente>` è `diskN` (per esempio `disk1`, equivale a `\\.\PhysicalDrive1`) oppure il percorso di un'immagine del disco.
+`<source>` is `diskN` (for example `disk1`, equivalent to `\\.\PhysicalDrive1`) or the path to a disk image. Run `apfsread --help` for the full list of commands and options (the help text is currently in Italian).
 
-### Esempi
+### Examples
 
-Vedere cosa c'è su un disco APFS (terminale da amministratore):
+See what is on an APFS disk (Administrator terminal):
 
 ```powershell
 .\apfsread.exe disk1 info
 .\apfsread.exe disk1 ls /
 ```
 
-Montare in **sola lettura** come unità `S:`:
+Mount **read-only** as drive `S:`:
 
 ```powershell
 .\apfsread.exe disk1 mount S
 ```
 
-Copiare una cartella:
+Copy a folder:
 
 ```powershell
-.\apfsread.exe disk1 cp /Documenti C:\Backup
+.\apfsread.exe disk1 cp /Documents C:\Backup
 ```
 
-### Scrittura (solo dischi di prova, a tuo rischio)
+### Writing (test disks only, at your own risk)
 
-1. Fai un backup. Usa un disco **di cui puoi perdere tutto**.
-2. Ricava l'UUID del container: `.\apfsread.exe disk1 inspect`.
-3. Monta in lettura e scrittura abilitando quell'UUID:
+1. Make a backup. Use a disk **you can afford to lose entirely**.
+2. Get the container UUID: `.\apfsread.exe disk1 inspect`.
+3. Mount read-write, enabling that UUID:
 
 ```powershell
 .\apfsread.exe disk1 --rw --allow-uuid 00000000-0000-0000-0000-000000000000 mount S
 ```
 
-4. Dopo ogni sessione di prova, **controlla il disco da un Mac** con Apple:
+4. After each test session, **check the disk from a Mac** with Apple's tool:
 
 ```bash
 sudo fsck_apfs -n /dev/diskNsM
 ```
 
-Se segnala errori, non usare più il disco in scrittura e apri una segnalazione con l'output.
+If it reports errors, stop writing to that disk and open an issue with the output.
 
-## Come funziona, in breve
+## How it works, briefly
 
-- Un lettore APFS scritto da zero (container, spaceman, mappe di oggetti, B-tree, estensioni, compressione).
-- La scrittura segue il modello copy-on-write di APFS: ogni modifica crea nuove versioni dei nodi, aggiorna checkpoint e superblocco per ultimo, e libera i blocchi vecchi solo alla fine. Un'interruzione lascia il disco all'ultimo stato coerente.
-- WinFsp (caricata a runtime, non serve a compilare) espone il volume a Windows.
-- Il codice è senza dipendenze di sistema oltre alla DLL di WinFsp.
+- An APFS reader written from scratch (container, space manager, object maps, B-trees, extents, compression).
+- Writing follows APFS's copy-on-write model: each change creates new versions of the nodes, updates the checkpoint, and writes the superblock last, freeing old blocks only at the end. An interruption leaves the disk at the last consistent state.
+- WinFsp (loaded at runtime, not needed to build) exposes the volume to Windows.
+- No system dependencies beyond the WinFsp DLL.
 
-## Contribuire
+## Contributing
 
-Segnalazioni e proposte sono benvenute. Se riporti un problema di scrittura, allega **sempre** l'output di `fsck_apfs -n` e dimmi esattamente cosa avevi fatto. Non allegare mai dati personali dal disco.
+Reports and suggestions are welcome. If you report a write problem, **always** attach the output of `fsck_apfs -n` and describe exactly what you did. Never attach personal data from the disk.
 
-## Licenza
+## License
 
-MIT, vedi [LICENSE](LICENSE). Nessuna garanzia: vedi i disclaimer in cima.
+MIT, see [LICENSE](LICENSE). No warranty: see the disclaimers above.
 
-*APFS e macOS sono marchi di Apple Inc. WinFsp è un progetto di Bill Zissimopoulos. Questo progetto non è affiliato a nessuno dei due.*
+*APFS and macOS are trademarks of Apple Inc. WinFsp is a project by Bill Zissimopoulos. This project is not affiliated with either.*
