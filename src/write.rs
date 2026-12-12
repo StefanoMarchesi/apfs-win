@@ -1508,6 +1508,84 @@ pub fn stress(reopen: &dyn Fn() -> Result<Container>, vol_idx: usize, n: usize, 
     Ok(())
 }
 
+// ------------------------------------------------------------ xattr
+
+/// XATTR_DATA_EMBEDDED: il valore sta dentro il record.
+const XATTR_DATA_EMBEDDED: u16 = 0x2;
+/// XATTR_MAX_EMBEDDED_SIZE della specifica: oltre, APFS usa uno stream.
+pub const XATTR_MAX_EMBEDDED: usize = 3804;
+
+/// Chiave j_xattr_key_t: intestazione (oid, tipo 4), lunghezza del nome
+/// compreso il NUL, nome terminato da NUL.
+fn xattr_key(id: u64, name: &str) -> Vec<u8> {
+    let mut k = key_hdr(id, 4).to_le_bytes().to_vec();
+    k.extend_from_slice(&((name.len() + 1) as u16).to_le_bytes());
+    k.extend_from_slice(name.as_bytes());
+    k.push(0);
+    k
+}
+
+/// Valore j_xattr_val_t con i dati incorporati.
+fn xattr_val(data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + data.len());
+    v.extend_from_slice(&XATTR_DATA_EMBEDDED.to_le_bytes());
+    v.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+/// Il nome è ammesso per un xattr scritto da noi? Solo il nostro spazio di
+/// nomi: mai attributi di sistema di Apple.
+fn check_xattr_name(name: &str) -> Result<()> {
+    if !name.starts_with("com.apfsread.") || name.len() > 127 || name.contains('\0') {
+        bail!("nome di attributo esteso non ammesso: {name}");
+    }
+    Ok(())
+}
+
+/// Scrive (o sostituisce) l'attributo esteso `name`, incorporato nel record,
+/// sull'inode `id`. Rifiuta: valori oltre `max_len` (e oltre il limite di
+/// APFS per i dati incorporati), elementi bloccati dal Mac, file clonati o
+/// con hard link, link simbolici, un attributo esistente salvato come stream.
+/// Se il valore è già quello, non scrive nulla.
+pub fn set_xattr(c: &Container, vol_idx: usize, id: u64, name: &str, value: &[u8], max_len: usize) -> Result<()> {
+    check_xattr_name(name)?;
+    if value.len() > max_len.min(XATTR_MAX_EMBEDDED) {
+        bail!("attributo {name} di {} byte: troppo grande (massimo {})", value.len(), max_len.min(XATTR_MAX_EMBEDDED));
+    }
+    let vol = c.volume(vol_idx)?;
+    let ino = vol.inode(id)?;
+    let what = format!("inode {id}");
+    if !ino.is_file() && !ino.is_dir() {
+        bail!("{what}: solo file e cartelle possono avere i nostri attributi");
+    }
+    check_not_immutable(&ino, &what)?;
+    if ino.is_file() {
+        if ino.nlink > 1 {
+            bail!("{what}: ha più hard link: attributo non scritto");
+        }
+        check_stream_exclusive(&vol, &ino, &what)?;
+    }
+    let key = xattr_key(id, name);
+    let val = xattr_val(value);
+    let mut existing: Option<Vec<u8>> = None;
+    vol.records(id, 4, &mut |k, v| {
+        if k.len() >= 10 && k[10..] == key[10..] {
+            existing = Some(v.to_vec());
+        }
+        Ok(())
+    })?;
+    if let Some(old) = &existing {
+        if old.len() < 4 || le16(old, 0) & XATTR_DATA_EMBEDDED == 0 {
+            bail!("{what}: l'attributo {name} esiste già in un formato non incorporato: non lo tocco");
+        }
+        if *old == val {
+            return Ok(());
+        }
+    }
+    run_txn(c, &vol, &mut |_t, _vsb| Ok(vec![Op::Insert { key: key.clone(), val: val.clone() }]))
+}
+
 pub fn mkdir(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
     let vol = c.volume(vol_idx)?;
     let comps: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
@@ -1612,6 +1690,36 @@ mod tests {
         let f = get(&m);
         assert!(check_no_dir_stats(&f, 22, "x").is_err());
         assert!(check_no_dir_stats(&f, 20, "x").is_ok());
+    }
+
+    #[test]
+    fn chiave_e_valore_xattr() {
+        use crate::wtree::{cmp_keys, KeyKind};
+        let k = xattr_key(40, "com.apfsread.meta");
+        assert_eq!(le64(&k, 0), (4u64 << 60) | 40);
+        assert_eq!(le16(&k, 8) as usize, "com.apfsread.meta".len() + 1);
+        assert_eq!(&k[10..], b"com.apfsread.meta\0");
+        // ordinamento: dopo l'inode (tipo 3) e prima degli extent (tipo 8)
+        // dello stesso oggetto; tra xattr per nome.
+        let fs = KeyKind::Fs { hashed: true };
+        let ino = key_hdr(40, 3).to_le_bytes().to_vec();
+        let ext = [key_hdr(40, 8).to_le_bytes().to_vec(), 0u64.to_le_bytes().to_vec()].concat();
+        let apple = xattr_key(40, "com.apple.quarantine");
+        assert_eq!(cmp_keys(fs, &ino, &k), std::cmp::Ordering::Less);
+        assert_eq!(cmp_keys(fs, &k, &ext), std::cmp::Ordering::Less);
+        assert_eq!(cmp_keys(fs, &k, &apple), std::cmp::Ordering::Less); // "apf" < "app"
+        assert_eq!(cmp_keys(fs, &k, &xattr_key(40, "com.apfsread.meta")), std::cmp::Ordering::Equal);
+        assert_eq!(cmp_keys(fs, &k, &xattr_key(41, "com.apfsread.meta")), std::cmp::Ordering::Less);
+
+        let v = xattr_val(b"abc");
+        assert_eq!(le16(&v, 0), XATTR_DATA_EMBEDDED);
+        assert_eq!(le16(&v, 2), 3);
+        assert_eq!(&v[4..], b"abc");
+
+        assert!(check_xattr_name("com.apfsread.meta").is_ok());
+        assert!(check_xattr_name("com.apple.quarantine").is_err());
+        assert!(check_xattr_name("com.apple.fs.symlink").is_err());
+        assert!(check_xattr_name("com.apfsread.\0x").is_err());
     }
 
     #[test]

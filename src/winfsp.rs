@@ -464,13 +464,53 @@ struct Fs {
     /// Attributi Windows e permessi per inode, tenuti in memoria finché il
     /// volume è montato (il Cestino li pretende coerenti).
     meta: Mutex<HashMap<u64, Meta>>,
+    /// Inode di cui l'xattr `META_XATTR` è già stato letto (o deciso).
+    meta_checked: Mutex<std::collections::HashSet<u64>>,
     meta_path: Option<String>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq)]
 struct Meta {
     attrs: Option<u32>,
     sd: Option<Vec<u8>>,
+    /// Salvato nel volume come xattr: non va più nel file in ProgramData.
+    in_apfs: bool,
+}
+
+/// Attributo esteso con attributi Windows e security descriptor.
+const META_XATTR: &str = "com.apfsread.meta";
+/// Tetto alla dimensione dell'xattr (APFS ne incorpora al massimo 3804).
+const META_MAX: usize = 4096;
+const META_VERSION: u8 = 1;
+
+/// Formato dell'xattr: versione (1), attributi presenti (0/1), attributi
+/// (u32 LE), poi il security descriptor self-relative (se c'è).
+fn encode_meta(m: &Meta) -> Vec<u8> {
+    let mut v = vec![META_VERSION, m.attrs.is_some() as u8];
+    v.extend_from_slice(&m.attrs.unwrap_or(0).to_le_bytes());
+    if let Some(sd) = &m.sd {
+        v.extend_from_slice(sd);
+    }
+    v
+}
+
+/// Legge l'xattr; None se il formato non è riconosciuto (allora si ignora).
+fn decode_meta(b: &[u8]) -> Option<Meta> {
+    if b.len() < 6 || b[0] != META_VERSION || b[1] > 1 {
+        return None;
+    }
+    let attrs = (b[1] == 1).then(|| u32::from_le_bytes(b[2..6].try_into().unwrap()));
+    let sd = &b[6..];
+    // Security descriptor self-relative: revisione 1, flag SE_SELF_RELATIVE
+    // (0x8000), almeno l'intestazione da 20 byte.
+    let sd = if sd.is_empty() {
+        None
+    } else if sd.len() >= 20 && sd[0] == 1 && u16::from_le_bytes([sd[2], sd[3]]) & 0x8000 != 0 {
+        Some(sd.to_vec())
+    } else {
+        return None;
+    };
+    Some(Meta { attrs, sd, in_apfs: true })
 }
 
 /// Contenuto in memoria di un file aperto in scrittura. `data` parte dal byte
@@ -744,7 +784,7 @@ fn load_meta(path: &str) -> HashMap<u64, Meta> {
         }
         let sd = if n > 0 { Some(b[o..o + n].to_vec()) } else { None };
         o += n;
-        m.insert(id, Meta { attrs: has_attrs.then_some(attrs), sd });
+        m.insert(id, Meta { attrs: has_attrs.then_some(attrs), sd, in_apfs: false });
     }
     m
 }
@@ -756,6 +796,9 @@ impl Fs {
         let Some(path) = self.meta_path.as_ref() else { return };
         let mut out = Vec::new();
         for (id, m) in self.meta.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if m.in_apfs {
+                continue; // già nel volume
+            }
             out.extend_from_slice(&id.to_le_bytes());
             out.push(m.attrs.is_some() as u8);
             out.extend_from_slice(&m.attrs.unwrap_or(0).to_le_bytes());
@@ -767,6 +810,65 @@ impl Fs {
         if let Err(e) = std::fs::write(path, out) {
             eprintln!("attenzione: attributi non salvati: {e}");
         }
+    }
+
+    /// Attributi e permessi salvati per un inode: prima l'xattr nel volume
+    /// (letto una volta e poi tenuto in memoria), altrimenti il vecchio file
+    /// in ProgramData. Solo nei mount in scrittura, come prima.
+    fn meta_of(&self, id: u64) -> Option<Meta> {
+        self.rw.as_ref()?;
+        let checked = self.meta_checked.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
+        if !checked {
+            let x = self.vol().xattr(id, META_XATTR);
+            let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ck = self.meta_checked.lock().unwrap_or_else(|e| e.into_inner());
+            // Un set_meta concorrente ha già deciso: non sovrascrivere.
+            if !ck.contains(&id) {
+                match x {
+                    Ok(Some(b)) => match decode_meta(&b) {
+                        Some(meta) => {
+                            m.insert(id, meta);
+                        }
+                        None => eprintln!("attenzione: {META_XATTR} dell'inode {id} non riconosciuto: ignorato"),
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Riprova alla prossima richiesta.
+                        eprintln!("lettura di {META_XATTR} (inode {id}) non riuscita: {e}");
+                        return m.get(&id).cloned();
+                    }
+                }
+                ck.insert(id);
+            }
+        }
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+    }
+
+    /// Modifica attributi/permessi di un inode, li salva nel volume come
+    /// xattr quando servono (attributi oltre ARCHIVE o un security
+    /// descriptor, o se erano già nel volume) e, se non si può, nel file.
+    fn set_meta(&self, id: u64, update: impl FnOnce(&mut Meta)) {
+        let before = self.meta_of(id).unwrap_or_default();
+        let mut m = before.clone();
+        update(&mut m);
+        let meaningful = m.sd.is_some() || m.attrs.is_some_and(|a| a & 0x7 != 0);
+        let mut in_apfs = false;
+        if before.in_apfs || meaningful {
+            let enc = encode_meta(&Meta { in_apfs: false, ..m.clone() });
+            match self.with_write(|c, vi| crate::write::set_xattr(c, vi, id, META_XATTR, &enc, META_MAX)) {
+                Ok(()) => in_apfs = true,
+                Err(e) => {
+                    eprintln!("attributi dell'inode {id} non salvati nel volume ({e}): uso il file in ProgramData");
+                    if before.in_apfs {
+                        eprintln!("attenzione: nel volume resta la versione precedente degli attributi dell'inode {id}");
+                    }
+                }
+            }
+        }
+        m.in_apfs = in_apfs;
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).insert(id, m);
+        self.meta_checked.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+        self.save_meta();
     }
 
     /// Flag BSD che bloccano ogni modifica (uchg, schg, uappnd, sappnd).
@@ -1000,7 +1102,7 @@ impl Fs {
         if self.rw.is_some() && ino.is_dir() && Self::immutable(ino) {
             attrs |= FILE_ATTRIBUTE_READONLY;
         }
-        if let Some(a) = self.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&ino.id).and_then(|m| m.attrs) {
+        if let Some(a) = self.meta_of(ino.id).and_then(|m| m.attrs) {
             attrs = (attrs & FILE_ATTRIBUTE_DIRECTORY) | (a & 0x27);
             // Gli attributi salvati da Windows non tolgono mai la sola
             // lettura imposta dal Mac (flag, permessi, link, compressione).
@@ -1029,7 +1131,7 @@ impl Fs {
         if psize.is_null() {
             return STATUS_SUCCESS;
         }
-        let own = self.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|m| m.sd.clone());
+        let own = self.meta_of(id).and_then(|m| m.sd);
         let src: &[u8] = own.as_deref().unwrap_or(&self.sd);
         let need = src.len();
         if *psize < need {
@@ -1217,18 +1319,20 @@ unsafe extern "system" fn cb_create(
         };
         let in_bin = path.to_ascii_lowercase().starts_with("\\$recycle.bin");
         if attrs & 0x7 != 0 || in_bin {
-            {
-                let mut m = f.meta.lock().unwrap_or_else(|e| e.into_inner());
-                let e = m.entry(ino.id).or_default();
+            let sd = if sd_in.is_null() {
+                None
+            } else {
+                let n = GetSecurityDescriptorLength(sd_in) as usize;
+                Some(std::slice::from_raw_parts(sd_in as *const u8, n).to_vec())
+            };
+            f.set_meta(ino.id, |e| {
                 if attrs & 0x27 != 0 {
                     e.attrs = Some(attrs & 0x27);
                 }
-                if !sd_in.is_null() {
-                    let n = GetSecurityDescriptorLength(sd_in) as usize;
-                    e.sd = Some(std::slice::from_raw_parts(sd_in as *const u8, n).to_vec());
+                if sd.is_some() {
+                    e.sd = sd;
                 }
-            }
-            f.save_meta();
+            });
         }
         let name = last_name(&path);
         *info = f.info(&ino, &name, 0);
@@ -1374,8 +1478,10 @@ unsafe extern "system" fn cb_set_basic_info(
     guard(|| {
         let h = &*(ctx as *const Handle);
         if attrs != 0 && attrs != 0xFFFF_FFFF {
-            fs().meta.lock().unwrap_or_else(|e| e.into_inner()).entry(h.ino.id).or_default().attrs = Some(attrs & 0x27);
-            fs().save_meta();
+            let f = fs();
+            if f.meta_of(h.ino.id).and_then(|m| m.attrs) != Some(attrs & 0x27) {
+                f.set_meta(h.ino.id, |e| e.attrs = Some(attrs & 0x27));
+            }
         }
         *info = fs().info(&h.ino, &h.name, h.cur_size());
         STATUS_SUCCESS
@@ -1574,7 +1680,7 @@ unsafe extern "system" fn cb_set_security(_fs: *mut c_void, ctx: *mut c_void, in
     guard(|| {
         let f = fs();
         let h = &*(ctx as *const Handle);
-        let cur = f.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&h.ino.id).and_then(|m| m.sd.clone()).unwrap_or_else(|| f.sd.clone());
+        let cur = f.meta_of(h.ino.id).and_then(|m| m.sd).unwrap_or_else(|| f.sd.clone());
         let mut new: *mut c_void = null_mut();
         if std::env::var_os("APFSREAD_TRACE").is_some() {
             eprintln!("set_security id={} {} info={info:#x}", h.ino.id, h.name);
@@ -1589,8 +1695,9 @@ unsafe extern "system" fn cb_set_security(_fs: *mut c_void, ctx: *mut c_void, in
         let n = GetSecurityDescriptorLength(new) as usize;
         let v = std::slice::from_raw_parts(new as *const u8, n).to_vec();
         (f.api.delete_sd)(new, f.api.set_sd_addr as *const c_void);
-        f.meta.lock().unwrap_or_else(|e| e.into_inner()).entry(h.ino.id).or_default().sd = Some(v);
-        f.save_meta();
+        if f.meta_of(h.ino.id).and_then(|m| m.sd).as_deref() != Some(&v[..]) {
+            f.set_meta(h.ino.id, |e| e.sd = Some(v));
+        }
         STATUS_SUCCESS
     })
 }
@@ -1904,6 +2011,7 @@ pub fn mount(c: Container, vol_idx: usize, letter: Option<char>, debug: bool, rw
         writes: std::sync::atomic::AtomicU64::new(0),
         buffers: BufOwners::default(),
         meta: Mutex::new(meta_path.as_deref().map(load_meta).unwrap_or_default()),
+        meta_checked: Mutex::new(std::collections::HashSet::new()),
         meta_path,
     };
     if FS.set(fsd).is_err() {
@@ -2100,6 +2208,36 @@ mod tests {
         assert!(load_plan(big, 0, bs).unwrap_err().starts_with(TOO_BIG));
         assert!(load_plan(big, big - 1, bs).is_err());
         assert!(load_plan(big + 1, big + 1, bs).is_err());
+    }
+
+    #[test]
+    fn meta_in_xattr() {
+        // SD self-relative minimo (revisione 1, SE_SELF_RELATIVE).
+        let mut sd = vec![0u8; 20];
+        sd[0] = 1;
+        sd[2..4].copy_from_slice(&0x8004u16.to_le_bytes());
+        for m in [
+            Meta { attrs: Some(0x6), sd: Some(sd.clone()), in_apfs: false },
+            Meta { attrs: None, sd: Some(sd.clone()), in_apfs: false },
+            Meta { attrs: Some(0x21), sd: None, in_apfs: false },
+            Meta::default(),
+        ] {
+            let enc = encode_meta(&m);
+            assert!(enc.len() <= META_MAX);
+            let dec = decode_meta(&enc).unwrap();
+            assert_eq!(dec, Meta { in_apfs: true, ..m });
+        }
+        // versioni sconosciute, dati corti o SD non valido: ignorati
+        assert!(decode_meta(&[]).is_none());
+        assert!(decode_meta(&[2, 0, 0, 0, 0, 0]).is_none());
+        assert!(decode_meta(&[1, 7, 0, 0, 0, 0]).is_none());
+        assert!(decode_meta(&[1, 0, 0, 0, 0, 0, 1, 2, 3]).is_none());
+        let mut bad = sd.clone();
+        bad[2] = 0;
+        bad[3] = 0;
+        assert!(decode_meta(&[&[1u8, 0, 0, 0, 0, 0][..], &bad].concat()).is_none());
+        // il tetto è sotto il limite APFS dei dati incorporati
+        assert!(META_MAX.min(crate::write::XATTR_MAX_EMBEDDED) == crate::write::XATTR_MAX_EMBEDDED);
     }
 
     #[test]
