@@ -1,4 +1,6 @@
-//! Mount del volume APFS come unità di Windows tramite WinFsp, in sola lettura.
+//! Mount del volume APFS come unità di Windows tramite WinFsp: in sola lettura
+//! per impostazione predefinita, in lettura e scrittura (sperimentale) solo
+//! sui container abilitati con --allow-uuid.
 //!
 //! La DLL di WinFsp (winfsp-a64.dll / winfsp-x64.dll) è caricata a runtime:
 //! non servono né l'import library né gli header. Le strutture sono scritte
@@ -316,7 +318,9 @@ struct VolRef<'a>(std::sync::RwLockReadGuard<'a, Option<Live>>);
 impl std::ops::Deref for VolRef<'_> {
     type Target = Volume<'static>;
     fn deref(&self) -> &Volume<'static> {
-        &self.0.as_ref().expect("volume non disponibile").vol
+        // Se anche ensure_live non è riuscito: panic catturato da `guard`
+        // (STATUS_INTERNAL_ERROR) invece di dati sbagliati.
+        &self.0.as_ref().expect("volume non disponibile (riapertura non riuscita)").vol
     }
 }
 
@@ -378,7 +382,7 @@ fn new_handle(ino: Inode, name: String, size: u64, path: String) -> Handle {
 
 impl Handle {
     fn cur_size(&self) -> u64 {
-        let w = self.wbuf.lock().unwrap();
+        let w = self.wbuf.lock().unwrap_or_else(|e| e.into_inner());
         match w.data.as_ref() {
             Some(d) => (w.base + d.len() as u64).max(w.eof),
             None => self.size,
@@ -410,7 +414,7 @@ impl Handle {
         if upto == 0 && !(last && w.base == 0) {
             return Ok(());
         }
-        let path = self.path.lock().unwrap().clone();
+        let path = self.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ap = f.apfs_path(&path).map_err(|_| Error::msg("percorso non più valido"))?;
         let base = w.base;
         let d = w.data.as_mut().unwrap();
@@ -427,7 +431,7 @@ impl Handle {
 
     /// Scrive su disco il contenuto modificato.
     fn flush(&self, last: bool) -> Result<()> {
-        let mut w = self.wbuf.lock().unwrap();
+        let mut w = self.wbuf.lock().unwrap_or_else(|e| e.into_inner());
         if !w.dirty {
             return Ok(());
         }
@@ -451,7 +455,7 @@ impl Handle {
         if w.base == 0 {
             // file ancora interamente in memoria: lo riscrive tutto
             let f = fs();
-            let path = self.path.lock().unwrap().clone();
+            let path = self.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let ap = f.apfs_path(&path).map_err(|_| Error::msg("percorso non più valido"))?;
             let data = w.data.as_deref().unwrap_or(&[]);
             f.with_write(|c, vi| crate::write::write_file(c, vi, &ap, data))?;
@@ -531,7 +535,7 @@ impl Fs {
     fn save_meta(&self) {
         let Some(path) = self.meta_path.as_ref() else { return };
         let mut out = Vec::new();
-        for (id, m) in self.meta.lock().unwrap().iter() {
+        for (id, m) in self.meta.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             out.extend_from_slice(&id.to_le_bytes());
             out.push(m.attrs.is_some() as u8);
             out.extend_from_slice(&m.attrs.unwrap_or(0).to_le_bytes());
@@ -594,30 +598,83 @@ impl Fs {
     }
 
     fn vol(&self) -> VolRef<'_> {
-        VolRef(self.live.read().unwrap())
+        self.ensure_live();
+        VolRef(self.live.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn invalidate(&self) {
-        self.listings.lock().unwrap().clear();
-        self.inodes.lock().unwrap().clear();
+        self.listings.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.inodes.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Esegue una modifica su disco con il container aperto in scrittura, poi
     /// riapre tutto (nuovo xid) e svuota le cache.
     fn with_write<R>(&self, f: impl FnOnce(&Container, usize) -> Result<R>) -> Result<R> {
         let cfg = self.rw.as_ref().ok_or_else(|| Error::msg("volume in sola lettura"))?;
-        let mut g = self.live.write().unwrap();
+        self.ensure_live();
+        let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
         let live = g.take().ok_or_else(|| Error::msg("volume non disponibile (riapertura non riuscita)"))?;
         let r = f(&live.c, cfg.vol_idx);
         drop(live);
-        let c = Container::open(crate::device::Device::open_rw(&cfg.src, cfg.base)?)?;
-        if let Ok(fb) = crate::write::free_blocks(&c) {
-            self.free_bytes.store(fb * c.block_size, Ordering::Relaxed);
+        let reopened = self.reopen(cfg);
+        if let Ok(l) = reopened {
+            *g = Some(l);
         }
-        *g = Some(Live::new(c, cfg.vol_idx)?);
         drop(g);
         self.invalidate();
-        r
+        match (r, self.live.read().unwrap_or_else(|e| e.into_inner()).is_some()) {
+            (r, true) => r,
+            (Ok(_), false) => Err(Error::msg("scrittura riuscita ma riapertura del volume non riuscita")),
+            (Err(e), false) => Err(e),
+        }
+    }
+
+    /// Riapre container e volume (fino a 3 tentativi) e aggiorna lo spazio libero.
+    fn reopen(&self, cfg: &RwCfg) -> Result<Live> {
+        let mut last = Error::msg("riapertura non tentata");
+        for i in 0..3 {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            let r = crate::device::Device::open_rw(&cfg.src, cfg.base)
+                .and_then(Container::open)
+                .and_then(|c| {
+                    if let Ok(fb) = crate::write::free_blocks(&c) {
+                        self.free_bytes.store(fb * c.block_size, Ordering::Relaxed);
+                    }
+                    Live::new(c, cfg.vol_idx)
+                });
+            match r {
+                Ok(l) => return Ok(l),
+                Err(e) => {
+                    eprintln!("riapertura del volume non riuscita (tentativo {}): {e}", i + 1);
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Se una riapertura precedente è fallita, riprova prima di usare il volume.
+    fn ensure_live(&self) {
+        if self.live.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return;
+        }
+        let Some(cfg) = self.rw.as_ref() else { return };
+        let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            if let Ok(l) = self.reopen(cfg) {
+                *g = Some(l);
+            }
+        }
+    }
+
+    /// C'è spazio per scrivere `bytes` byte di dati (più un margine per i
+    /// metadati)? Lo spazio liberato dalla vecchia versione del file non
+    /// conta: si libera solo a transazione completata.
+    fn has_room(&self, bytes: u64) -> bool {
+        let margin = 256 * self.block_size;
+        bytes.div_ceil(self.block_size) * self.block_size + margin <= self.free_bytes.load(Ordering::Relaxed)
     }
 
     /// Percorso Windows -> percorso APFS con i nomi reali. L'ultimo
@@ -646,11 +703,11 @@ impl Fs {
     }
 
     fn inode(&self, id: u64) -> Result<Inode> {
-        if let Some(i) = self.inodes.lock().unwrap().get(&id) {
+        if let Some(i) = self.inodes.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
             return Ok(i.clone());
         }
         let i = self.vol().inode(id)?;
-        let mut c = self.inodes.lock().unwrap();
+        let mut c = self.inodes.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() > 200_000 {
             c.clear();
         }
@@ -659,7 +716,7 @@ impl Fs {
     }
 
     fn listing(&self, dir: u64) -> Result<Arc<Listing>> {
-        if let Some(l) = self.listings.lock().unwrap().get(&dir) {
+        if let Some(l) = self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&dir) {
             return Ok(l.clone());
         }
         let vol = self.vol();
@@ -670,7 +727,7 @@ impl Fs {
         let real = all.iter().map(|e| e.2.clone()).collect();
         let entries = all.into_iter().map(|e| (e.0, e.1)).collect();
         let l = Arc::new(Listing { entries, real, index });
-        let mut c = self.listings.lock().unwrap();
+        let mut c = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() > 5000 {
             c.clear();
         }
@@ -716,8 +773,14 @@ impl Fs {
         if self.rw.is_some() && ino.is_dir() && Self::immutable(ino) {
             attrs |= FILE_ATTRIBUTE_READONLY;
         }
-        if let Some(a) = self.meta.lock().unwrap().get(&ino.id).and_then(|m| m.attrs) {
+        if let Some(a) = self.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&ino.id).and_then(|m| m.attrs) {
             attrs = (attrs & FILE_ATTRIBUTE_DIRECTORY) | (a & 0x27);
+            // Gli attributi salvati da Windows non tolgono mai la sola
+            // lettura imposta dal Mac (flag, permessi, link, compressione).
+            let blocked = if ino.is_dir() { Self::immutable(ino) } else { Self::quick_block(ino).is_some() };
+            if self.rw.is_none() || blocked {
+                attrs |= FILE_ATTRIBUTE_READONLY;
+            }
             if attrs == 0 {
                 attrs = 0x80;
             }
@@ -739,7 +802,7 @@ impl Fs {
         if psize.is_null() {
             return STATUS_SUCCESS;
         }
-        let own = self.meta.lock().unwrap().get(&id).and_then(|m| m.sd.clone());
+        let own = self.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|m| m.sd.clone());
         let src: &[u8] = own.as_deref().unwrap_or(&self.sd);
         let need = src.len();
         if *psize < need {
@@ -831,7 +894,6 @@ unsafe extern "system" fn cb_open(
         let name = last_name(&path);
         let size = f.size_of(&ino);
         *info = f.info(&ino, &name, size);
-        let ra = Mutex::new(ReadAhead::default());
         *pctx = Box::into_raw(Box::new(new_handle(ino, name, size, path))) as *mut c_void;
         STATUS_SUCCESS
     })
@@ -846,12 +908,16 @@ unsafe extern "system" fn cb_write_protected() -> i32 {
 }
 
 unsafe extern "system" fn cb_close(_fs: *mut c_void, ctx: *mut c_void) {
-    if !ctx.is_null() {
-        let h = Box::from_raw(ctx as *mut Handle);
+    if ctx.is_null() {
+        return;
+    }
+    let h = Box::from_raw(ctx as *mut Handle);
+    let _ = guard(|| {
         if let Err(e) = h.flush(true) {
             eprintln!("errore di scrittura alla chiusura di {}: {e}", h.name);
         }
-    }
+        0
+    });
 }
 
 // ----------------------------------------------- callback di scrittura ----
@@ -919,7 +985,7 @@ unsafe extern "system" fn cb_create(
         let in_bin = path.to_ascii_lowercase().starts_with("\\$recycle.bin");
         if attrs & 0x7 != 0 || in_bin {
             {
-                let mut m = f.meta.lock().unwrap();
+                let mut m = f.meta.lock().unwrap_or_else(|e| e.into_inner());
                 let e = m.entry(ino.id).or_default();
                 if attrs & 0x27 != 0 {
                     e.attrs = Some(attrs & 0x27);
@@ -935,7 +1001,7 @@ unsafe extern "system" fn cb_create(
         *info = f.info(&ino, &name, 0);
         let h = new_handle(ino, name, 0, path);
         if !is_dir {
-            h.wbuf.lock().unwrap().data = Some(Vec::new());
+            h.wbuf.lock().unwrap_or_else(|e| e.into_inner()).data = Some(Vec::new());
         }
         *pctx = Box::into_raw(Box::new(h)) as *mut c_void;
         STATUS_SUCCESS
@@ -956,7 +1022,7 @@ unsafe extern "system" fn cb_overwrite(
             return STATUS_FILE_IS_A_DIRECTORY;
         }
         {
-            let mut w = h.wbuf.lock().unwrap();
+            let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
             w.data = Some(Vec::new());
             w.base = 0;
             w.eof = 0;
@@ -983,7 +1049,7 @@ unsafe extern "system" fn cb_write(
         if h.ino.is_dir() {
             return STATUS_INVALID_DEVICE_REQUEST;
         }
-        let mut w = h.wbuf.lock().unwrap();
+        let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = h.load_buf(&mut w) {
             return io_err(e);
         }
@@ -1014,6 +1080,10 @@ unsafe extern "system" fn cb_write(
             return STATUS_INVALID_PARAMETER;
         }
         let rel = (off - base) as usize;
+        if !fs().has_room(total.max(off + n as u64) - base) {
+            eprintln!("spazio esaurito: scrittura di {} rifiutata", h.name);
+            return STATUS_DISK_FULL;
+        }
         {
             let d = w.data.as_mut().unwrap();
             if rel + n > d.len() {
@@ -1061,7 +1131,7 @@ unsafe extern "system" fn cb_set_basic_info(
     guard(|| {
         let h = &*(ctx as *const Handle);
         if attrs != 0 && attrs != 0xFFFF_FFFF {
-            fs().meta.lock().unwrap().entry(h.ino.id).or_default().attrs = Some(attrs & 0x27);
+            fs().meta.lock().unwrap_or_else(|e| e.into_inner()).entry(h.ino.id).or_default().attrs = Some(attrs & 0x27);
             fs().save_meta();
         }
         *info = fs().info(&h.ino, &h.name, h.cur_size());
@@ -1081,13 +1151,17 @@ unsafe extern "system" fn cb_set_file_size(
         if h.ino.is_dir() {
             return STATUS_INVALID_DEVICE_REQUEST;
         }
-        let mut w = h.wbuf.lock().unwrap();
+        let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
         if set_alloc == 0 {
             if let Err(e) = h.load_buf(&mut w) {
                 return io_err(e);
             }
             if new_size < w.base {
                 return STATUS_INVALID_PARAMETER;
+            }
+            if !fs().has_room(new_size - w.base) {
+                eprintln!("spazio esaurito: dimensione {new_size} rifiutata per {}", h.name);
+                return STATUS_DISK_FULL;
             }
             let rel = (new_size - w.base) as usize;
             let d = w.data.as_mut().unwrap();
@@ -1171,7 +1245,7 @@ unsafe extern "system" fn cb_rename(
         if let Err(e) = f.with_write(|c, vi| crate::write::rename_opts(c, vi, &afrom, &ato, replace_target)) {
             return write_err(e);
         }
-        *h.path.lock().unwrap() = to;
+        *h.path.lock().unwrap_or_else(|e| e.into_inner()) = to;
         STATUS_SUCCESS
     })
 }
@@ -1185,8 +1259,8 @@ unsafe extern "system" fn cb_cleanup(_fs: *mut c_void, ctx: *mut c_void, _name: 
         let h = &*(ctx as *const Handle);
         if flags & 1 != 0 {
             // FspCleanupDelete
-            h.wbuf.lock().unwrap().dirty = false;
-            let path = h.path.lock().unwrap().clone();
+            h.wbuf.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
+            let path = h.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Ok(ap) = f.apfs_path(&path) {
                 if let Err(e) = f.with_write(|c, vi| crate::write::delete(c, vi, &ap)) {
                     eprintln!("errore di cancellazione: {e}");
@@ -1203,7 +1277,7 @@ unsafe extern "system" fn cb_set_security(_fs: *mut c_void, ctx: *mut c_void, in
     guard(|| {
         let f = fs();
         let h = &*(ctx as *const Handle);
-        let cur = f.meta.lock().unwrap().get(&h.ino.id).and_then(|m| m.sd.clone()).unwrap_or_else(|| f.sd.clone());
+        let cur = f.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&h.ino.id).and_then(|m| m.sd.clone()).unwrap_or_else(|| f.sd.clone());
         let mut new: *mut c_void = null_mut();
         if std::env::var_os("APFSREAD_TRACE").is_some() {
             eprintln!("set_security id={} {} info={info:#x}", h.ino.id, h.name);
@@ -1218,7 +1292,7 @@ unsafe extern "system" fn cb_set_security(_fs: *mut c_void, ctx: *mut c_void, in
         let n = GetSecurityDescriptorLength(new) as usize;
         let v = std::slice::from_raw_parts(new as *const u8, n).to_vec();
         (f.api.delete_sd)(new, f.api.set_sd_addr as *const c_void);
-        f.meta.lock().unwrap().entry(h.ino.id).or_default().sd = Some(v);
+        f.meta.lock().unwrap_or_else(|e| e.into_inner()).entry(h.ino.id).or_default().sd = Some(v);
         f.save_meta();
         STATUS_SUCCESS
     })
@@ -1230,7 +1304,7 @@ fn read_ahead(h: &Handle, offset: u64, b: &mut [u8]) -> Result<usize> {
     let vol: &Volume = &vol_g;
     let end = (offset + b.len() as u64).min(h.size);
     let want = (end - offset) as usize;
-    let mut ra = h.ra.lock().unwrap();
+    let mut ra = h.ra.lock().unwrap_or_else(|e| e.into_inner());
     // Già in memoria.
     if offset >= ra.start && end <= ra.start + ra.data.len() as u64 {
         let s = (offset - ra.start) as usize;
@@ -1275,7 +1349,7 @@ unsafe extern "system" fn cb_read(
         }
         let b = std::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
         {
-            let w = h.wbuf.lock().unwrap();
+            let w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(d) = w.data.as_ref() {
                 let total = (w.base + d.len() as u64).max(w.eof);
                 if offset >= total {
@@ -1300,8 +1374,8 @@ unsafe extern "system" fn cb_read(
                 }
                 let from = offset + done as u64;
                 if done < b.len() && from < total {
-                    let s = (from - w.base) as usize;
-                    let n = d.len().saturating_sub(s).min(b.len() - done);
+                    let s = ((from - w.base) as usize).min(d.len());
+                    let n = (d.len() - s).min(b.len() - done);
                     b[done..done + n].copy_from_slice(&d[s..s + n]);
                     done += n;
                     let zeros = (total - (offset + done as u64)).min((b.len() - done) as u64) as usize;

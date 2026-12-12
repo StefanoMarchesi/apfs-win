@@ -48,6 +48,10 @@ pub fn sanitize(name: &str) -> (String, bool) {
 }
 
 pub fn copy_tree(vol: &Volume, id: u64, src: &str, dest: &Path, st: &mut Stats) -> Result<()> {
+    // Limite alla profondità: protegge da cartelle circolari (volume corrotto).
+    if src.matches('/').count() > 1024 {
+        return Err(crate::error::Error::msg(format!("{src}: cartelle troppo annidate o circolari")));
+    }
     let ino = vol.inode(id)?;
     if ino.is_dir() {
         fs::create_dir_all(dest)?;

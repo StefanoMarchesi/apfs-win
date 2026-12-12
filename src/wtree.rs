@@ -145,7 +145,8 @@ fn parse_node(b: &[u8], spec: &TreeSpec) -> Result<PNode> {
     let leaf = flags & F_LEAF != 0;
     let fx = flags & F_FIXED != 0;
     let (ks, vs) = spec.fixed.unwrap_or((16, 16));
-    let mut entries = Vec::with_capacity(n);
+    // n viene dal nodo: non può superare le voci che stanno in un blocco.
+    let mut entries = Vec::with_capacity(n.min(b.len() / 4));
     for i in 0..n {
         let (ko, kl, vo, vl) = if fx {
             let e = toc + i * 4;
@@ -757,11 +758,9 @@ mod tests {
     fn check(io: &mut MemIo, spec: &TreeSpec, root: u64, expect: &[Entry]) {
         let mut nodes = 0u64;
         let mut keys = 0u64;
-        let mut maxlevel = 0;
         let rp = if spec.virtual_ { io.resolve(root).unwrap() } else { root };
         let rb = io.read(rp).unwrap();
         let rn = parse_node(&rb, spec).unwrap();
-        maxlevel = maxlevel.max(rn.level);
         walk(io, spec, root, true, rn.level, &mut nodes, &mut keys, None);
         let info = rn.info.unwrap();
         assert_eq!(le64(&info, 24), keys, "key_count");

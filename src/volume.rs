@@ -332,6 +332,7 @@ impl<'c> Volume<'c> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn xattr_names(&self, id: u64) -> Result<Vec<String>> {
         let mut out = Vec::new();
         self.records(id, T_XATTR, &mut |k, _| {

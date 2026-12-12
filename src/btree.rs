@@ -186,6 +186,7 @@ impl Omap {
     }
 
     /// Indirizzo fisico del nodo radice dell'albero dell'object map.
+    #[allow(dead_code)]
     pub fn tree_root(&self) -> u64 {
         self.tree
     }

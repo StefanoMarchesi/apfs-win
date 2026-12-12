@@ -21,7 +21,8 @@ use std::path::Path;
 use volume::{Inode, Volume};
 
 const USAGE: &str = "\
-apfsread - lettore APFS in sola lettura (non scrive mai sul disco)
+apfsread - lettore APFS per Windows: in sola lettura per impostazione
+predefinita; scrittura sperimentale solo con --rw e --allow-uuid
 
 Uso:
   apfsread <sorgente> info
@@ -31,7 +32,15 @@ Uso:
   apfsread <sorgente> mount [X:]                          [-v N]
   apfsread unmount X:
 
-mount   monta il volume come unità di Windows in sola lettura (serve WinFsp);
+Scrittura (sperimentale, richiede --rw --allow-uuid <UUID del container>):
+  apfsread <sorgente> mkdir <percorso>
+  apfsread <sorgente> put   <file-di-windows> <percorso-apfs>
+  apfsread <sorgente> write <file-di-windows> <percorso-apfs>
+  apfsread <sorgente> rm    <percorso>
+  apfsread <sorgente> mv    <da> <a>
+
+mount   monta il volume come unità di Windows (serve WinFsp): in sola lettura,
+        oppure in lettura e scrittura con --rw --allow-uuid <UUID>;
         senza lettera usa la prima libera partendo da Z:.
 
 <sorgente>  diskN (es. disk1 = \\\\.\\PhysicalDrive1, serve un terminale da amministratore)
@@ -40,6 +49,8 @@ mount   monta il volume come unità di Windows in sola lettura (serve WinFsp);
 Opzioni:
   -v, --volume N   volume da usare (l'elenco è in 'info'); predefinito 0
   --offset BYTE    offset del container APFS; predefinito: letto dalla tabella GPT
+  --rw             apre il disco in scrittura (solo con --allow-uuid)
+  --allow-uuid U   UUID del container su cui la scrittura è permessa (una volta sola)
 ";
 
 fn main() {
@@ -66,7 +77,9 @@ fn run() -> Result<()> {
             "--rw" => rw = true,
             "--allow-uuid" => {
                 let v = it.next().ok_or_else(|| Error::msg("--allow-uuid richiede un UUID"))?;
-                let _ = write::EXTRA_UUID.set(write::parse_uuid(&v)?);
+                if write::EXTRA_UUID.set(write::parse_uuid(&v)?).is_err() {
+                    bail!("--allow-uuid si può indicare una volta sola");
+                }
             }
             "--offset" => {
                 let v = it.next().ok_or_else(|| Error::msg("--offset richiede un valore"))?;
@@ -157,8 +170,12 @@ fn run() -> Result<()> {
                 let c = reopen()?;
                 let v = c.volume(vol_idx)?;
                 let mut stack = vec![pos[2].trim_end_matches('/').to_string()];
+                let mut seen = std::collections::HashSet::new();
                 while let Some(dir) = stack.pop() {
                     let id = v.lookup(&dir)?;
+                    if !seen.insert(id) || items.len() > 1_000_000 {
+                        bail!("rmall: cartelle circolari o troppi elementi: annullato prima di cancellare");
+                    }
                     for e in v.readdir(id)? {
                         let p = format!("{dir}/{}", e.name);
                         let is_dir = v.inode(e.id)?.is_dir();
@@ -170,7 +187,8 @@ fn run() -> Result<()> {
                 }
             }
             // figli prima dei genitori
-            items.reverse();            let n = items.len();
+            items.reverse();
+            let n = items.len();
             for (p, _) in &items {
                 write::delete(&reopen()?, vol_idx, p)?;
             }

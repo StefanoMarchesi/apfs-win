@@ -66,7 +66,8 @@ fn zlib_rsrc(r: &[u8], size: usize) -> Result<Vec<u8>> {
         bail!("resource fork malformato");
     }
     let count = le32(r, base) as usize;
-    let mut out = Vec::with_capacity(size);
+    // Tetto alla riserva: `size` viene da un'intestazione su disco.
+    let mut out = Vec::with_capacity(size.min(64 << 20));
     for i in 0..count {
         let e = base + 4 + i * 8;
         if e + 8 > r.len() {
