@@ -308,6 +308,66 @@ fn max_xid_on_disk(c: &Container, cp: &Checkpoint) -> Result<u64> {
     Ok(best)
 }
 
+/// Mutex nominato di Windows per UUID del container: due processi apfsread
+/// non preparano né scrivono transazioni sullo stesso container insieme.
+/// (Il controllo dello xid su disco in `run_txn` resta la difesa principale:
+/// copre anche un Mac o un processo che ha aperto il container prima.)
+struct TxnLock {
+    #[cfg(windows)]
+    h: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(sa: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+    fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
+    fn ReleaseMutex(h: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+}
+
+impl TxnLock {
+    #[cfg(windows)]
+    fn acquire(uuid: &[u8]) -> Result<TxnLock> {
+        let hex: String = uuid.iter().map(|b| format!("{b:02X}")).collect();
+        let mut h = std::ptr::null_mut();
+        for scope in ["Global", "Local"] {
+            let name: Vec<u16> = format!("{scope}\\apfsread-txn-{hex}").encode_utf16().chain(Some(0)).collect();
+            h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if !h.is_null() {
+                break;
+            }
+        }
+        if h.is_null() {
+            bail!("impossibile creare il mutex della transazione");
+        }
+        // WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 0x80 (il processo precedente è
+        // terminato a metà: lo xid su disco dirà se il nostro stato è valido).
+        match unsafe { WaitForSingleObject(h, 30_000) } {
+            0 | 0x80 => Ok(TxnLock { h }),
+            _ => {
+                unsafe { CloseHandle(h) };
+                bail!("un altro processo sta scrivendo sullo stesso container: riprova più tardi")
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn acquire(_uuid: &[u8]) -> Result<TxnLock> {
+        Ok(TxnLock {})
+    }
+}
+
+impl Drop for TxnLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            ReleaseMutex(self.h);
+            CloseHandle(self.h);
+        }
+    }
+}
+
 /// Esegue una transazione: `edit` riceve la transazione e il superblock del
 /// volume (modificabile) e prepara le modifiche all'albero del file system
 /// restituendo le operazioni da applicare.
@@ -321,6 +381,7 @@ pub fn run_txn(
         bail!("il disco non è stato aperto in scrittura");
     }
     check_volume_writable(c, vol)?;
+    let _lock = TxnLock::acquire(&c.sb[72..88])?;
     let bs = c.block_size as usize;
     let cp = load_checkpoint(c)?;
     let xid = c.xid + 1;
@@ -1089,7 +1150,7 @@ pub fn rename_opts(c: &Container, vol_idx: usize, from: &str, to: &str, replace:
     let vol = c.volume(vol_idx)?;
     let (pa, na) = split_path(from)?;
     let (pb, nb) = split_path(to)?;
-    if nb.len() > 255 || nb.contains(['/', ' ']) {
+    if nb.len() > 255 || nb.contains(['/', '\0']) {
         bail!("nome non valido: {nb}");
     }
     let parent_a = vol.lookup(&pa.join("/"))?;
@@ -1431,6 +1492,18 @@ mod tests {
         }
         let ino = Inode { bsd_flags: 0x20 | 0x8000, ..Default::default() };
         assert!(check_not_immutable(&ino, "x").is_ok());
+    }
+
+    #[test]
+    fn mutex_della_transazione() {
+        let u = [0x5Au8; 16];
+        let a = TxnLock::acquire(&u).unwrap();
+        // stesso thread: il mutex di Windows è rientrante
+        let b = TxnLock::acquire(&u).unwrap();
+        drop(b);
+        drop(a);
+        // da un altro thread si ottiene dopo il rilascio
+        std::thread::spawn(move || TxnLock::acquire(&u).map(|_| ()).unwrap()).join().unwrap();
     }
 
     #[test]
