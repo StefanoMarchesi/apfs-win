@@ -1507,7 +1507,17 @@ unsafe extern "system" fn cb_set_file_size(
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         let mut w = h.wbuf.lock().unwrap_or_else(|e| e.into_inner());
-        if set_alloc == 0 {
+        // Con set_alloc != 0 Windows chiede solo l'allocazione, ma se la nuova
+        // dimensione è minore di quella attuale il file va troncato (come NTFS):
+        // è così che arriva un'apertura con TRUNCATE_EXISTING.
+        let truncate_alloc = set_alloc != 0 && {
+            let cur = match w.data.as_ref() {
+                Some(d) => (w.base + d.len() as u64).max(w.eof),
+                None => h.fresh().map(|i| fs().size_of(&i)).unwrap_or(h.size),
+            };
+            new_size < cur
+        };
+        if set_alloc == 0 || truncate_alloc {
             if new_size == 0 && w.data.is_none() {
                 // Troncamento a zero: non serve caricare il contenuto.
                 if !w.dirty {
