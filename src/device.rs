@@ -150,9 +150,13 @@ fn fill(file: &File, abs: u64, buf: &mut [u8]) -> std::io::Result<()> {
 
 /// Lettura allineata relativa all'inizio del container.
 fn read_rel(src: &Source, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    let abs = src.base + off;
+    let range = || std::io::Error::new(ErrorKind::InvalidInput, "lettura fuori intervallo");
+    let abs = src.base.checked_add(off).ok_or_else(range)?;
     let start = abs & !(ALIGN - 1);
-    let end = (abs + len as u64 + ALIGN - 1) & !(ALIGN - 1);
+    let end = abs
+        .checked_add(len as u64 + ALIGN - 1)
+        .ok_or_else(range)?
+        & !(ALIGN - 1);
     let mut buf = vec![0u8; (end - start) as usize];
     fill(&src.file, start, &mut buf)?;
     let s = (abs - start) as usize;
