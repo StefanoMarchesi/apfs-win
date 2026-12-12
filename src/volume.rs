@@ -34,6 +34,8 @@ const UF_COMPRESSED: u32 = 0x20;
 
 /// Tipo di extended field con il data stream (j_dstream_t) del file.
 const INO_EXT_TYPE_DSTREAM: u8 = 8;
+/// Tipo di extended field con la chiave delle statistiche di cartella.
+const INO_EXT_TYPE_DIR_STATS_KEY: u8 = 10;
 
 /// Massimo stream letto tutto in memoria (read_stream_all).
 const MAX_STREAM_IN_RAM: u64 = 4 << 30;
@@ -61,6 +63,8 @@ pub struct Inode {
     pub size: u64,
     pub alloc: u64,
     pub has_dstream: bool,
+    /// Presente l'xfield INO_EXT_TYPE_DIR_STATS_KEY (statistiche di cartella).
+    pub dir_stats_xf: bool,
 }
 
 impl Inode {
@@ -182,6 +186,9 @@ fn parse_inode(id: u64, v: &[u8]) -> Result<Inode> {
                 ino.size = le64(v, data);
                 ino.alloc = le64(v, data + 8);
                 ino.has_dstream = true;
+            }
+            if t == INO_EXT_TYPE_DIR_STATS_KEY {
+                ino.dir_stats_xf = true;
             }
             hdr += 4;
             data += (sz + 7) & !7;
@@ -467,6 +474,14 @@ mod tests {
         assert_eq!(ino.private_id, 77);
         assert_eq!(ino.internal_flags, 0x410);
         assert!(parse_inode(5, &v[..50]).is_err());
+        assert!(!ino.dir_stats_xf);
+        // xfield DIR_STATS_KEY (tipo 10, 8 byte)
+        let mut d = v.clone();
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&8u16.to_le_bytes());
+        d.extend_from_slice(&[10, 0x20, 8, 0]);
+        d.extend_from_slice(&[0u8; 8]);
+        assert!(parse_inode(5, &d).unwrap().dir_stats_xf);
         assert_eq!(split_key(&[1, 2, 3]), (0, 0));
     }
 }

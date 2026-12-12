@@ -766,6 +766,7 @@ pub fn create_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Re
         bail!("{} non è una cartella", parents.join("/"));
     }
     check_not_immutable(&pino, "cartella genitore")?;
+    check_vol_dir_stats(&vol, parent, path)?;
     if vol.lookup_in(parent, name)?.is_some() {
         bail!("esiste già: {path}");
     }
@@ -936,6 +937,39 @@ const BSD_NO_CHANGE: u32 = 0x2 | 0x4 | 0x2_0000 | 0x4_0000;
 /// Limite ai passi quando si risale la catena delle cartelle.
 const MAX_DEPTH: u32 = 4096;
 
+/// INODE_MAINTAIN_DIR_STATS: la cartella tiene statistiche (numero di figli e
+/// dimensione totale di tutto il sottoalbero) in un record DIR_STATS.
+const INODE_MAINTAIN_DIR_STATS: u64 = 0x2;
+
+fn has_dir_stats(ino: &crate::volume::Inode) -> bool {
+    ino.internal_flags & INODE_MAINTAIN_DIR_STATS != 0 || ino.dir_stats_xf
+}
+
+/// Rifiuta le modifiche dentro `dir` se `dir` o una cartella che la contiene
+/// tiene le statistiche di cartella (MAINTAIN_DIR_STATS): le statistiche
+/// contano figli e byte di tutto il sottoalbero e non le aggiorniamo, quindi
+/// resterebbero sbagliate. Le cartelle normali create dal Mac non hanno il flag.
+fn check_no_dir_stats(inode_of: &dyn Fn(u64) -> Result<crate::volume::Inode>, dir: u64, what: &str) -> Result<()> {
+    let mut cur = dir;
+    for _ in 0..MAX_DEPTH {
+        let ino = inode_of(cur)?;
+        if has_dir_stats(&ino) {
+            bail!(
+                "{what}: la cartella (inode {cur}) mantiene le statistiche di cartella (MAINTAIN_DIR_STATS), che non so aggiornare: scrittura rifiutata"
+            );
+        }
+        if cur == crate::volume::ROOT_DIR_ID || ino.parent == cur || ino.parent < crate::volume::ROOT_DIR_ID {
+            return Ok(());
+        }
+        cur = ino.parent;
+    }
+    bail!("{what}: catena di cartelle troppo lunga o circolare: scrittura rifiutata")
+}
+
+fn check_vol_dir_stats(vol: &Volume, dir: u64, what: &str) -> Result<()> {
+    check_no_dir_stats(&|id| vol.inode(id), dir, what)
+}
+
 fn check_not_immutable(ino: &crate::volume::Inode, what: &str) -> Result<()> {
     if ino.bsd_flags & BSD_NO_CHANGE != 0 {
         bail!("{what}: bloccato dal Mac (flag uchg/schg/uappnd/sappnd)");
@@ -1086,6 +1120,10 @@ fn plan_delete(vol: &Volume, parent: u64, entry: &crate::volume::DirEntry, path:
         bail!("{path}: solo file e cartelle si possono cancellare");
     }
     check_not_immutable(&ino, path)?;
+    check_vol_dir_stats(vol, parent, path)?;
+    if has_dir_stats(&ino) {
+        bail!("{path}: la cartella mantiene le statistiche di cartella (MAINTAIN_DIR_STATS): cancellazione rifiutata");
+    }
     if ino.is_file() && ino.nlink > 1 {
         bail!("{path}: ha più hard link, non supportato");
     }
@@ -1164,6 +1202,11 @@ pub fn rename_opts(c: &Container, vol_idx: usize, from: &str, to: &str, replace:
     let entry = vol.lookup_in(parent_a, na)?.ok_or_else(|| Error::msg(format!("non trovato: {from}")))?;
     let ino = vol.inode(entry.id)?;
     check_not_immutable(&ino, from)?;
+    check_vol_dir_stats(&vol, parent_a, from)?;
+    check_vol_dir_stats(&vol, parent_b, to)?;
+    if has_dir_stats(&ino) {
+        bail!("{from}: la cartella mantiene le statistiche di cartella (MAINTAIN_DIR_STATS): rinomina rifiutata");
+    }
     if !ino.is_dir() && ino.nlink > 1 {
         bail!("{from}: ha più hard link, rinomina non supportata");
     }
@@ -1249,6 +1292,7 @@ pub fn write_file(c: &Container, vol_idx: usize, path: &str, data: &[u8]) -> Res
         bail!("{path}: non è un file semplice (cartella, link o file compresso): non supportato");
     }
     check_not_immutable(&ino, path)?;
+    check_vol_dir_stats(&vol, parent, path)?;
     check_stream_exclusive(&vol, &ino, path)?;
     let recs = gather(&vol, &ino)?;
     let id = entry.id;
@@ -1292,6 +1336,7 @@ pub fn append_file(c: &Container, vol_idx: usize, path: &str, offset: u64, data:
         bail!("{path}: non è un file semplice: non supportato");
     }
     check_not_immutable(&ino, path)?;
+    check_vol_dir_stats(&vol, parent, path)?;
     check_stream_exclusive(&vol, &ino, path)?;
     let disk_size = vol.file_size(&ino).unwrap_or(ino.size);
     if disk_size != offset {
@@ -1441,6 +1486,7 @@ pub fn mkdir(c: &Container, vol_idx: usize, path: &str) -> Result<()> {
         bail!("{} non è una cartella", parents.join("/"));
     }
     check_not_immutable(&pino, "cartella genitore")?;
+    check_vol_dir_stats(&vol, parent, path)?;
     if vol.lookup_in(parent, name)?.is_some() {
         bail!("esiste già: {path}");
     }
@@ -1492,6 +1538,45 @@ mod tests {
         }
         let ino = Inode { bsd_flags: 0x20 | 0x8000, ..Default::default() };
         assert!(check_not_immutable(&ino, "x").is_ok());
+    }
+
+    #[test]
+    fn statistiche_di_cartella_rifiutate() {
+        use std::collections::HashMap;
+        // radice 2 -> A 20 -> B 21 -> C 22; anello 30 <-> 31
+        let mut m: HashMap<u64, Inode> = HashMap::new();
+        let dir = |id, parent, fl| Inode { id, parent, internal_flags: fl, mode: 0o040755, ..Default::default() };
+        m.insert(2, dir(2, 1, 0x8000));
+        m.insert(20, dir(20, 2, 0x8000));
+        m.insert(21, dir(21, 20, 0x8000));
+        m.insert(22, dir(22, 21, 0x8000));
+        m.insert(30, dir(30, 31, 0));
+        m.insert(31, dir(31, 30, 0));
+        let get = |m: &HashMap<u64, Inode>| {
+            let m = m.clone();
+            move |id: u64| m.get(&id).cloned().ok_or_else(|| Error::msg("manca"))
+        };
+        let f = get(&m);
+        for d in [2, 20, 21, 22] {
+            assert!(check_no_dir_stats(&f, d, "x").is_ok(), "{d}");
+        }
+        assert!(check_no_dir_stats(&f, 30, "x").is_err(), "anello");
+        assert!(check_no_dir_stats(&f, 99, "x").is_err(), "inode mancante");
+
+        // flag su un antenato: rifiutato tutto il sottoalbero, non i fratelli
+        m.get_mut(&20).unwrap().internal_flags |= INODE_MAINTAIN_DIR_STATS;
+        let f = get(&m);
+        for d in [20, 21, 22] {
+            assert!(check_no_dir_stats(&f, d, "x").is_err(), "{d}");
+        }
+        assert!(check_no_dir_stats(&f, 2, "x").is_ok());
+
+        // solo l'xfield DIR_STATS_KEY, senza flag: rifiutato lo stesso
+        m.get_mut(&20).unwrap().internal_flags = 0x8000;
+        m.get_mut(&21).unwrap().dir_stats_xf = true;
+        let f = get(&m);
+        assert!(check_no_dir_stats(&f, 22, "x").is_err());
+        assert!(check_no_dir_stats(&f, 20, "x").is_ok());
     }
 
     #[test]
