@@ -9,6 +9,7 @@ mod gpt;
 mod inspect;
 mod obj;
 mod space;
+mod verify;
 mod volume;
 mod write;
 mod wtree;
@@ -31,6 +32,7 @@ Uso:
   apfsread <sorgente> cat <percorso>                      [-v N]
   apfsread <sorgente> cp  <percorso> <cartella-di-destinazione> [-v N]
   apfsread <sorgente> mount [X:]                          [-v N]
+  apfsread <sorgente> verify                              [-v N]
   apfsread unmount X:
 
 Scrittura (sperimentale, richiede --rw --allow-uuid <UUID del container>):
@@ -43,6 +45,11 @@ Scrittura (sperimentale, richiede --rw --allow-uuid <UUID del container>):
 mount   monta il volume come unità di Windows (serve WinFsp): in sola lettura,
         oppure in lettura e scrittura con --rw --allow-uuid <UUID>;
         senza lettera usa la prima libera partendo da Z:.
+
+verify  controllo di coerenza in sola lettura (checkpoint, spaceman, object
+        map, B-tree, file system, blocchi usati contro bitmap); senza -v
+        controlla tutti i volumi. Esce con 0 solo se il risultato è OK.
+        Il giudizio di riferimento resta fsck_apfs -n su un Mac.
 
 <sorgente>  diskN (es. disk1 = \\\\.\\PhysicalDrive1, serve un terminale da amministratore)
             oppure il percorso di un'immagine del disco o della sola partizione.
@@ -64,6 +71,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut offset = None;
     let mut vol_idx = 0usize;
+    let mut vol_given = false;
     let mut debug = false;
     let mut rw = false;
     let mut pos: Vec<String> = Vec::new();
@@ -89,6 +97,7 @@ fn run() -> Result<()> {
             "-v" | "--volume" => {
                 let v = it.next().ok_or_else(|| Error::msg("-v richiede un numero"))?;
                 vol_idx = v.parse().map_err(|_| Error::msg("numero di volume non valido"))?;
+                vol_given = true;
             }
             _ => pos.push(a),
         }
@@ -103,6 +112,22 @@ fn run() -> Result<()> {
         std::process::exit(2);
     }
     let src = resolve_source(&pos[0]);
+    if pos[1] == "verify" {
+        // Sempre in sola lettura: Device::open non chiede diritti di scrittura.
+        if rw {
+            bail!("verify lavora solo in sola lettura: togli --rw");
+        }
+        let c = match open_container(&src, offset) {
+            Ok((c, _)) => c,
+            Err(e) => {
+                println!("ERRORE: container non apribile: {e}");
+                println!("PROBLEMI: 1");
+                std::process::exit(1);
+            }
+        };
+        let r = verify::verify(&c, vol_given.then_some(vol_idx))?;
+        std::process::exit(if r.ok() { 0 } else { 1 });
+    }
     // Il mount aspetta che il disco venga collegato; gli altri comandi no.
     let (c, base) = if pos[1] == "mount" && !rw {
         wait_for_container(&src, offset)?

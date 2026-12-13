@@ -85,10 +85,13 @@ apfsread <sorgente> ls  [percorso]                      [-v N]
 apfsread <sorgente> cat <percorso>                      [-v N]
 apfsread <sorgente> cp  <percorso> <cartella-di-destinazione> [-v N]
 apfsread <sorgente> mount [X:]                          [-v N]
+apfsread <sorgente> verify                              [-v N]
 apfsread unmount X:
 ```
 
 `<sorgente>` è `diskN` (per esempio `disk1`, equivale a `\\.\PhysicalDrive1`) oppure il percorso di un'immagine del disco.
+
+`verify` è un controllo di coerenza **in sola lettura** (checkpoint, spaceman, object map, B-tree, file system, blocchi usati contro le bitmap): stampa ogni problema come ERRORE o AVVISO e termina con `OK` (codice di uscita 0) oppure `PROBLEMI: N`. Senza `-v` controlla tutti i volumi. Non sostituisce `fsck_apfs -n` di Apple, che resta il giudice di riferimento.
 
 ### Esempi
 

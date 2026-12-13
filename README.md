@@ -90,10 +90,13 @@ apfsread <source> ls  [path]                      [-v N]
 apfsread <source> cat <path>                      [-v N]
 apfsread <source> cp  <path> <destination-folder> [-v N]
 apfsread <source> mount [X:]                      [-v N]
+apfsread <source> verify                          [-v N]
 apfsread unmount X:
 ```
 
 `<source>` is `diskN` (for example `disk1`, equivalent to `\\.\PhysicalDrive1`) or the path to a disk image. Run `apfsread --help` for the full list of commands and options (the help text is currently in Italian).
+
+`verify` is a **read-only** consistency check (checkpoint, space manager, object maps, B-trees, file system, used blocks against the allocation bitmaps). It prints each problem as ERRORE (error) or AVVISO (warning) and ends with `OK` (exit code 0) or `PROBLEMI: N`; output is in Italian. Without `-v` it checks every volume. It does not replace Apple's `fsck_apfs -n`, which remains the reference.
 
 ### Examples
 
