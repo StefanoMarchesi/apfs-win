@@ -56,7 +56,7 @@ I file che Windows non può toccare senza rischio (flag `uchg`/`schg` del Mac, h
 
 - Non scrive su volumi cifrati, con snapshot o sigillati.
 - Non crea né modifica hard link, link simbolici, resource fork, file compressi.
-- Il Cestino di Windows è salvato come metadati **sul PC**, non sul disco (un altro PC può mostrare "Cestino danneggiato" la prima volta).
+- Le impostazioni del Cestino di Windows sono salvate sul disco come attributo esteso (com.apfsread.meta), con un file di ripiego sul PC per le voci più vecchie.
 - Nessun supporto per `.Trashes` del Mac, per ACL avanzate, per volumi Fusion.
 - Non è stato provato su dischi grandi (centinaia di GB) in scrittura.
 

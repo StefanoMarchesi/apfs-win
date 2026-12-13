@@ -59,10 +59,11 @@ Files Windows cannot safely touch (macOS `uchg`/`schg` flags, hard links, symlin
 
 - No writing to encrypted, snapshotted or sealed volumes.
 - No creating or modifying hard links, symlinks, resource forks or compressed files.
-- The Windows Recycle Bin metadata is stored **on the PC**, not on the disk (another PC may show "Recycle Bin is corrupted" the first time).
+- Windows Recycle Bin settings are stored on the disk as an extended attribute (com.apfsread.meta), with a fallback file on the PC for older entries.
 - No support for the Mac `.Trashes` folder, advanced ACLs or Fusion volumes.
 - Not tested for writing on large disks (hundreds of GB).
 - See [TODO.md](TODO.md) for known open points (written in Italian).
+- Appending to an existing file larger than 256 MiB is refused unless its size is a multiple of the block size.
 
 ---
 
