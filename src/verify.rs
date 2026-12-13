@@ -1044,15 +1044,17 @@ fn check_spaceman(ctx: &mut Ctx, cp: &Cp) -> Option<SpaceInfo> {
                 ok = false;
             }
         }
-        // La tabella degli xid conta solo per gli slot in uso: quelli liberi o
-        // mai usati contengono valori residui (anche enormi) e non vanno letti.
-        for &s in &slots {
+        // La tabella degli xid è indicizzata per blocco LOGICO della bitmap (come
+        // la tabella degli slot), non per slot dell'anello: la voce i è lo xid
+        // della versione corrente del blocco logico i. Gli slot liberi non hanno
+        // una voce e non vanno letti.
+        for (i, &s) in slots.iter().enumerate() {
             if s >= bm_cnt {
                 continue;
             }
-            let x = le64(&sm, off_xid + 8 * s as usize);
+            let x = le64(&sm, off_xid + 8 * i);
             if x > c.xid {
-                ctx.rep.error("pool", format!("slot in uso {s} dell'anello: xid {x} più recente del checkpoint"));
+                ctx.rep.error("pool", format!("blocco logico {i} (slot in uso {s}) dell'anello: xid {x} più recente del checkpoint"));
             }
         }
         // Lista libera degli slot: da head seguendo next fino a 0xFFFF.
