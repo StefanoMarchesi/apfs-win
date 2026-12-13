@@ -49,6 +49,7 @@ const ST_PHYSICAL: u32 = 0x4000_0000;
 const OID_MASK: u64 = 0x0fff_ffff_ffff_ffff;
 const OMAP_VAL_DELETED: u32 = 0x1;
 const OMAP_VAL_ENCRYPTED: u32 = 0x4;
+const ROOT_PARENT_ID: u64 = 1;
 const PRIV_DIR_ID: u64 = 3;
 const INODE_IS_SPARSE: u64 = 0x200;
 const MIN_USER_ID: u64 = 16;
@@ -782,7 +783,7 @@ fn check_container(ctx: &mut Ctx) -> Option<Cp> {
         } else if !checksum_ok(&b0) {
             ctx.rep.warn("superblocco", "blocco 0: checksum errato (vale la copia nell'area dei checkpoint)");
         } else if obj_xid(&b0) > c.xid {
-            ctx.rep.error("superblocco", format!("blocco 0: xid {} più recente del checkpoint valido ({})", obj_xid(&b0), c.xid));
+            ctx.rep.warn("superblocco", format!("blocco 0: xid {} più recente del checkpoint valido ({}): l'ultimo checkpoint potrebbe essere incompleto", obj_xid(&b0), c.xid));
         }
     }
     ctx.claim(0, 1, "superblocco (blocco 0)");
@@ -1043,10 +1044,15 @@ fn check_spaceman(ctx: &mut Ctx, cp: &Cp) -> Option<SpaceInfo> {
                 ok = false;
             }
         }
-        for i in 0..bm_cnt as usize {
-            let x = le64(&sm, off_xid + 8 * i);
+        // La tabella degli xid conta solo per gli slot in uso: quelli liberi o
+        // mai usati contengono valori residui (anche enormi) e non vanno letti.
+        for &s in &slots {
+            if s >= bm_cnt {
+                continue;
+            }
+            let x = le64(&sm, off_xid + 8 * s as usize);
             if x > c.xid {
-                ctx.rep.error("pool", format!("slot {i} dell'anello: xid {x} più recente del checkpoint"));
+                ctx.rep.error("pool", format!("slot in uso {s} dell'anello: xid {x} più recente del checkpoint"));
             }
         }
         // Lista libera degli slot: da head seguendo next fino a 0xFFFF.
@@ -1613,7 +1619,8 @@ impl FsCheck<'_> {
             let orphan = ino.parent == PRIV_DIR_ID;
             if kind == 4 {
                 if ino.nlink as u64 != g.drecs {
-                    ctx.rep.error("figli-cartella", format!("cartella {oid}: {} figli dichiarati, {} voci", ino.nlink, g.drecs));
+                    // Cartelle speciali (root, private-dir, ...): solo avviso.
+                    ctx.rep.emit(oid >= MIN_USER_ID, "figli-cartella", format!("cartella {oid}: {} figli dichiarati, {} voci", ino.nlink, g.drecs));
                 }
             } else {
                 if g.drecs > 0 {
@@ -1632,7 +1639,9 @@ impl FsCheck<'_> {
                 }
             }
             self.inodes.push(InoRec { id: oid, nlink: ino.nlink, kind, orphan });
-        } else if g.drecs > 0 {
+        } else if g.drecs > 0 && oid != ROOT_PARENT_ID {
+            // Il genitore 1 non ha inode: contiene solo "root" (2) e
+            // "private-dir" (3), la cui esistenza si controlla in finish().
             ctx.rep.error("voci-senza-inode", format!("{} voci nella cartella {oid}, che non ha un inode", g.drecs));
         }
         self.refs.extend(g.xrefs);
@@ -2438,6 +2447,9 @@ mod tests {
         v
     }
     fn drec(parent: u64, name: &str, target: u64) -> E {
+        drec_t(parent, name, target, 8)
+    }
+    fn drec_t(parent: u64, name: &str, target: u64, dtype: u16) -> E {
         let mut key = k(parent, 9);
         let len = name.len() as u32 + 1;
         key.extend_from_slice(&((name_hash(name, true) << 10) | len).to_le_bytes());
@@ -2445,7 +2457,7 @@ mod tests {
         key.push(0);
         let mut v = vec![0u8; 18];
         p64(&mut v, 0, target);
-        p16(&mut v, 16, 8);
+        p16(&mut v, 16, dtype);
         (key, v)
     }
     fn ext(oid: u64, logical: u64, len: u64, phys: u64) -> E {
@@ -2478,6 +2490,9 @@ mod tests {
         /// Il file 18 dichiara 20480 byte, oltre gli extent (12288): coda
         /// sparsa senza extent; Some(true) = con il flag INODE_IS_SPARSE.
         tail: Option<bool>,
+        /// Voci del genitore speciale 1: "root" -> 2, "private-dir" -> 3
+        /// (come nei volumi veri; l'inode 1 non esiste).
+        root_parent: bool,
     }
 
     /// Container da 256 blocchi con un volume e tre file:
@@ -2574,6 +2589,10 @@ mod tests {
             ext(18, 0, 4096, 53),
             ext(18, 4096, 8192, 0),
         ];
+        if o.root_parent {
+            fs.push(drec_t(1, "root", 2, 4));
+            fs.push(drec_t(1, "private-dir", 3, 4));
+        }
         for i in 0..o.many {
             let id = 100 + i;
             fs.push((k(id, 3), inode(2, id, 1, 0o100644, None)));
@@ -2730,6 +2749,35 @@ mod tests {
         assert!(r.ok());
         for c in ["segnato-usato-non-raggiunto", "omap-orfana", "inode-orfano", "contatore-volume", "hash-nome", "stream-orfano"] {
             assert!(!r.has(c), "avviso inatteso {c}");
+        }
+    }
+
+    #[test]
+    fn xid_residui_negli_slot_liberi_del_pool() {
+        // Come sulla chiavetta vera: valori spazzatura nella tabella degli
+        // xid per gli slot liberi o mai usati (1..15) non sono errori.
+        let mut img = build(&Opt::default());
+        let junk = [18446744069414715393u64, 2251829878849541, 28078, u64::MAX];
+        for i in 1..16usize {
+            p64(blk(&mut img, 5), 400 + 8 * i, junk[i % junk.len()]);
+        }
+        reseal(&mut img, 5);
+        let r = run(&img, "pool-xid-liberi");
+        assert_eq!(r.errors, 0, "nessun errore atteso per gli slot liberi");
+        assert!(!r.has("pool"));
+        // Lo stesso valore nello slot in uso (0) resta un errore.
+        p64(blk(&mut img, 5), 400, 2251829878849541);
+        reseal(&mut img, 5);
+        assert!(run(&img, "pool-xid-in-uso").has_error("pool"));
+    }
+
+    #[test]
+    fn voci_del_genitore_1() {
+        // "root" e "private-dir" stanno nel genitore 1, che non ha inode.
+        let r = run(&build(&Opt { root_parent: true, ..Default::default() }), "genitore1");
+        assert_eq!(r.errors, 0, "nessun errore atteso");
+        for c in ["voci-senza-inode", "voce-senza-inode", "nlink", "tipo-voce", "figli-cartella"] {
+            assert!(!r.has(c), "segnalazione inattesa {c}");
         }
     }
 
